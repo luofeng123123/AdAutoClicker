@@ -1,6 +1,7 @@
 #import "AACConfig.h"
 #import "AACLogger.h"
 #import "AACUtil.h"
+#import <math.h>
 
 @interface AACConfig ()
 + (NSDictionary *)defaultValues;
@@ -38,6 +39,8 @@
 
 + (NSDictionary *)defaultValues {
     return @{
+        // Bumped when defaults change in a way existing config.json files should inherit.
+        @"configVersion": @2,
         @"enabled": @YES,
         // Observation mode by default: detect + log only, never click.
         @"autoClickEnabled": @NO,
@@ -56,10 +59,14 @@
 
         @"scoreThreshold": @5,
         @"scanIntervalMs": @250,
-        @"stableDuration": @0.25,
+        // Slightly below one scan interval, so the first tap lands on the very next tick.
+        @"stableDuration": @0.15,
         // Extra random 0..N ms wait after the candidate becomes stable, so the tap timing is not constant.
-        @"clickDelayJitterMs": @1200,
+        // Kept short (<=350ms) because splash ads live only ~3-5s.
+        @"clickDelayJitterMs": @350,
         @"userTouchQuiet": @1.5,
+        // Quiet period after a cold launch / returning to foreground (splash ads show immediately).
+        @"launchTouchQuiet": @0.5,
         @"clickCooldown": @2.0,
         // Each cooldown is multiplied by a random factor in [1-jitter, 1+jitter].
         @"clickCooldownJitter": @0.4,
@@ -106,19 +113,37 @@
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
         NSMutableDictionary *merged = [self.defaults mutableCopy];
+        NSDictionary *fileValues = nil;
         NSData *data = [NSData dataWithContentsOfFile:self.configPath];
         if (data.length > 0) {
             id object = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
             if ([object isKindOfClass:[NSDictionary class]]) {
-                [(NSDictionary *)object enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+                fileValues = (NSDictionary *)object;
+                [fileValues enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
                     if ([key isKindOfClass:[NSString class]]) {
                         merged[key] = value;
                     }
                 }];
             }
         }
+        BOOL needsSave = ![[NSFileManager defaultManager] fileExistsAtPath:self.configPath];
+        if (fileValues && [fileValues[@"configVersion"] integerValue] < 2) {
+            // Migration to configVersion 2 (v0.2.0): tighter tap timing for short splash ads.
+            // Only override values that still equal the old defaults, and drop obsolete keys.
+            NSNumber *stable = merged[@"stableDuration"];
+            if ([stable isKindOfClass:[NSNumber class]] && fabs([stable doubleValue] - 0.25) < 0.001) {
+                merged[@"stableDuration"] = @0.15;
+            }
+            NSNumber *jitter = merged[@"clickDelayJitterMs"];
+            if ([jitter isKindOfClass:[NSNumber class]] && [jitter integerValue] > 350) {
+                merged[@"clickDelayJitterMs"] = @350;
+            }
+            [merged removeObjectForKey:@"autoDisableAfterFailures"];
+            merged[@"configVersion"] = @2;
+            needsSave = YES;
+        }
         self.values = merged;
-        if (![[NSFileManager defaultManager] fileExistsAtPath:self.configPath]) {
+        if (needsSave) {
             [self saveConfig];
         }
         [self reloadRules];

@@ -14,17 +14,17 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 - 评分信号：目标文本（+3）、精确目标（+1）、倒计时文本（+2）、广告 SDK 类名关键词（+3）、高层级独立窗口（+1）、广告层（+3）、角落（+1，右上/右下/左下）、小按钮（+1，面积 ≤ 屏 6%）、已采集规则（+5，类名 + 父级类名链 + VC 类 + 文本匹配后不要求固定坐标）；文本提取覆盖 `UIButton` 的 `currentTitle`、`titleLabel`、attributedTitle 以及 iOS 15+ 的 `configuration.title`
 - 纯图片跳过按钮（无任何文字）：在已认定广告层内，按钮尺寸（≥16pt）、位于右上/右下/左下角、面积小的可交互控件自动达到阈值（3+1+1=5）被点击；自带其他文字的视图（如底部“隐私政策”链接）不加结构分；左上角不加成以免误点 App 返回键；滚动容器内不参与，可通过 `detectImageOnlyButtons=false` 关闭
 - 广告层内的自定义跳过控件（v0.1.6+）：广告层内除 `UIControl`/手势视图外，普通 `UIView`（可交互）以及文本命中“跳过/关闭”的 `UILabel` 也参与打分，配合 TouchSynth 点击其中心（优量汇 GDT 开屏的“跳过”就属于这种非 `UIControl` 视图）；面积超过窗口 30% 的视图扣 8 分并记“整屏容器”，避免点到广告根容器中心（CTA）
-- 点击失败后的分级重试（v0.1.7+，v0.1.8 快速升级，v0.1.9 触摸直投/手势喂入，v0.1.10 收录广告 SDK 自研手势）：同一广告层的点击校验失败后不再原样重复，而是按策略逐级升级：`step 0` TouchSynth 点真正的“跳过”文本标签（`AACTapTargetInView` 把纯容器解析到内部 `UILabel`，日志 `tap target resolved`）→ `step 1` 换目标内另一落点再点一次（`touchsynth-retap`）→ `step 2` 从命中视图沿响应链找可用 `UIControl` 发 down/up 或启用中的 `UITapGestureRecognizer` 直接触发 target/action（`control-chain` / `gesture-chain`，日志打印每级祖先的 `g=` 手势数/`c=` 控件数）→ `step 3` 手势喂入（`gesture-feed`）：自建 `UITouch`+`UITouchesEvent` 喂给命中视图祖先链上的手势识别器（v0.1.10 起不再跳过类名含 `SystemGesture` 的 SDK 自研识别器，如 `GDTSystemGestureRecognizer`，只排除 `_UI` 开头的 UIKit 私有类），让其自身状态机按真实坐标识别（日志 `gesture feed: hit=.. recognizers=类@视图(enabled,state,targets)..`）；若识别器没有 `touchesBegan:/touchesEnded:` 或仍停在 Possible，则兜底直接触发它的 target/action → `step 4` 触摸直投（`direct-touch`）：自建 `UITouch` 对命中视图调用 `touchesBegan:/touchesEnded:`，由 UIResponder 默认转发到祖先的自定义触摸处理 → `step 5` 语义兜底：只在广告层的 SDK 对象（GDT/CSJ 等及其 ivar 引用的 SDK 对象）上查找并调用无参 `skip*`/`close*`/`dismiss*` 动作方法（v0.1.10 排除 `originSkipView`/`skipButtonCenter`/`closeNodes` 这类属性 getter，最多尝试 5 个；`enableSemanticFallback=false` 可关闭）；日志 `semantic fallback: ad objects=[...] matches=N probe=[...]` 列出含关键词的方法名与参数类型，`semantic dump: [...]` 列出 SDK 手势/关闭服务类的方法名；六步都失败后从头循环。每次失败后下一策略在约 0.1–0.15s 内立即执行（跳过冷却/稳定期/随机等待），升级后的复核只等 0.5s（首次仍是 0.4s + `verifyDelay`），保证 5 秒开屏广告在自动关闭前能跑完所有策略，仍受每分钟上限与连续层保护约束
+- 点击失败后的分级重试（v0.1.7+，v0.1.8 快速升级，v0.1.9 触摸直投/手势喂入，v0.1.10 收录广告 SDK 自研手势）：同一广告层的点击校验失败后不再原样重复，而是按策略逐级升级：`step 0` TouchSynth 点真正的“跳过”文本标签（`AACTapTargetInView` 把纯容器解析到内部 `UILabel`，日志 `tap target resolved`）→ `step 1` 换目标内另一落点再点一次（`touchsynth-retap`）→ `step 2` 从命中视图沿响应链找可用 `UIControl` 发 down/up 或启用中的 `UITapGestureRecognizer` 直接触发 target/action（`control-chain` / `gesture-chain`，日志打印每级祖先的 `g=` 手势数/`c=` 控件数）→ `step 3` 手势喂入（`gesture-feed`）：自建 `UITouch`+`UITouchesEvent` 喂给命中视图祖先链上的手势识别器（v0.1.10 起不再跳过类名含 `SystemGesture` 的 SDK 自研识别器，如 `GDTSystemGestureRecognizer`，只排除 `_UI` 开头的 UIKit 私有类），让其自身状态机按真实坐标识别（日志 `gesture feed: hit=.. recognizers=类@视图(enabled,state,targets)..`）；若识别器没有 `touchesBegan:/touchesEnded:` 或仍停在 Possible，则兜底直接触发它的 target/action → `step 4` 触摸直投（`direct-touch`）：自建 `UITouch` 对命中视图调用 `touchesBegan:/touchesEnded:`，由 UIResponder 默认转发到祖先的自定义触摸处理 → `step 5` 语义兜底：只在广告层的 SDK 对象（GDT/CSJ 等及其 ivar 引用的 SDK 对象）上查找并调用无参 `skip*`/`close*`/`dismiss*` 动作方法（v0.1.10 排除 `originSkipView`/`skipButtonCenter`/`closeNodes` 这类属性 getter，最多尝试 5 个；`enableSemanticFallback=false` 可关闭）；日志 `semantic fallback: ad objects=[...] matches=N probe=[...]` 列出含关键词的方法名与参数类型，`semantic dump: [...]` 列出 SDK 手势/关闭服务类的方法名；六步都失败后从头循环。每次失败后下一策略在约 0.1–0.15s 内立即执行（跳过冷却/稳定期/随机等待），升级后的复核只等 0.5s（首次仍是 0.4s + `verifyDelay`），保证 5 秒开屏广告在自动关闭前能跑完所有策略，仍受每分钟上限与连续层保护约束。v0.2.0 起：若目标命中链上没有可用 `UIControl` 但存在广告 SDK 自研手势识别器（如 GDT 开屏的 `GDTSystemGestureRecognizer`），step 0 会直接改为手势喂入（日志 `gesture-feed first: ... (step 0 -> 3)`），不再先浪费约 1.5s 做对 GDT 必然无效的 step 0/1；失败升级改为 50ms 后主动补跑一次扫描（`dispatch_after` 触发 `tick`），不再被 250ms 扫描周期量化到约 0.3s；中间失败日志降为 DEBUG，只有整轮策略都失败才记 ERROR 并弹 toast
 - 点击诊断（v0.1.7+）：启动时开启 TouchSynth 自带 verbose 日志（设备日志里出现 `[TouchSynth]` 行，能看到实际命中视图与事件投递路径）；每次点按前打印 `tap point (x, y) variant=.. target=.. hit=.. gestures=.. control=.. chain=..`，即该坐标上 UIKit hitTest 命中的视图与祖先链
-- 倒计时时机（v0.1.7+）：`CLICK` 与 `verify FAILED` 日志都带 `countdown=N`；可设 `waitCountdownBeforeClick=true` 让它只在倒计时 ≤1 时才点击（用于判断某些 SDK 是否倒计时期间不响应跳过）；v0.1.8 起不再用“倒计时补点”打断策略升级（倒计时 1 的补点会挤掉后续策略）
-- 校验时机（v0.1.7+）：点击后 0.4s 先查一次（快速关闭的广告立即判成功），仍可见时在 `verifyDelay`（默认 0.9s）再查一次，两次都未消失才判失败并升级策略；日志带 `method`/`step`/`countdown`
+- 倒计时时机（v0.1.7+）：`CLICK` 与 `verify failed` 日志都带 `countdown=N`；可设 `waitCountdownBeforeClick=true` 让它只在倒计时 ≤1 时才点击（用于判断某些 SDK 是否倒计时期间不响应跳过）；v0.1.8 起不再用“倒计时补点”打断策略升级（倒计时 1 的补点会挤掉后续策略）
+- 校验时机（v0.1.7+，v0.2.0 收紧）：点击后 0.4s 先查一次（快速关闭的广告立即判成功）；只有“真实触摸（`touchsynth`）且命中链上有可用 `UIControl`”时，0.4s 仍可见才会在 `verifyDelay`（默认 0.9s）再查一次（防止关闭动画慢于 0.4s 被误判）；手势喂入、非控件视图及升级后的步骤一律 0.4–0.5s 直接判失败并升级；日志带 `method`/`step`/`countdown`
 - 非 `UIControl` 候选点击兜底：无 TouchSynth 时，会尝试候选按钮尺寸（≤窗口 20%）的可点击祖先执行控件事件/手势，不会向上爬到整屏滑动容器
 - 满屏乱跑的跳过按钮：候选身份不含坐标与倒计时数字（`跳过 3` / `跳过` 视为同一候选）；按钮被移动、重建或改文字只切换跟踪的最新视图，不重置稳定计时；点击后 0.9s 校验时若同身份候选仍存在则判为失败（避免按钮重建造成“假成功”）
 - 高风险词一票否决（支付/购买/开通/订阅/下载/安装/允许/同意/授权/登录/领取/抽奖及英文对应词）
-- 防误触：默认观察模式；App 在前台才扫描；用户最近 1.5s 有触摸不点击；控件需稳定可见 0.25s 后再随机等待 0–1.2s 才点击；点击冷却 2s 并按 ±40% 随机波动；每分钟最多 6 次；滚动容器内不参与结构加成；点击后 0.9s 校验控件/广告层是否消失
+- 防误触：默认观察模式；App 在前台才扫描；用户最近 1.5s 有触摸不点击（冷启动/回到前台只等 `launchTouchQuiet` 默认 0.5s，避免吃掉开屏广告最开始的 1 秒）；控件需稳定可见 0.15s 后再随机等待 0–0.35s 才点击；点击冷却 2s 并按 ±40% 随机波动；每分钟最多 6 次；滚动容器内不参与结构加成；点击后 0.4s 校验控件/广告层是否消失
 - 失败重试与连续层保护：旧层未关掉时记一次失败但**不再自动停用规则**，下次换随机落点/时长重试，连续失败到 `ruleFailureWarnThreshold`（默认 5 次）只在日志告警；连续广告层被逐层点击，单轮连续点击达到 `maxChainClicks`（默认 6 次）后暂停 `chainPauseSeconds`（默认 10s）防止死循环
 - 校验区分“同一层广告没关掉”与“关掉后又弹了下一层”：点击时记录控件所属的 window / ViewController / 顶层容器；校验时旧控件消失且同指纹控件出现在**新的** window / VC / 容器里，判定本次点击成功（连续广告层不再被误计为失败），随后继续识别并点击新层的跳过按钮（位置变了也按新位置重新定位）；若旧控件消失但同指纹控件仍在同一层，才记失败
-- 拟人点击：优先通过外部 `libTouchSynth.dylib` 合成真实 `UITouch`/`UIEvent` 触摸链（`clickMode=auto`，宿主进程里加载了 TouchSynth 就自动启用），在控件可见区域内随机抖动落点、随机按压时长 60–150ms；稳定后随机等待 0–1.2s 再点，点击冷却随机波动，两次点击间隔、落点、按压时长都不固定。未加载 TouchSynth 时回退为 `UIControl` 的 down/up 事件，日志会明确标出 `method=control` 并提示安装 TouchSynth
+- 拟人点击：优先通过外部 `libTouchSynth.dylib` 合成真实 `UITouch`/`UIEvent` 触摸链（`clickMode=auto`，宿主进程里加载了 TouchSynth 就自动启用），在控件可见区域内随机抖动落点、随机按压时长 60–150ms；稳定后随机等待 0–0.35s 再点，点击冷却随机波动，两次点击间隔、落点、按压时长都不固定。未加载 TouchSynth 时回退为 `UIControl` 的 down/up 事件，日志会明确标出 `method=control` 并提示安装 TouchSynth
 - 每种数据都在宿主 App 沙盒内：`Documents/AdAutoClicker/{config.json, rules.json, logs/}`
 
 ## 目录
@@ -106,17 +106,19 @@ bash scripts/build.sh
 | `allowSystemApps` | false | 默认跳过 bundleId 以 `com.apple.` 开头的系统 App |
 | `enableGestureFallback` | false | 允许对非 UIControl 的手势视图调用私有 target/action（实验性） |
 | `clickMode` | `"auto"` | 点击方式：`auto`/`touchsynth` 表示检测到 TouchSynth 时用真实触摸，否则回退控件事件；`control` 强制只用 `UIControl` 事件（旧行为） |
-| `clickDelayJitterMs` | 1200 | 候选稳定后再随机等待 0–N 毫秒才点击，避免固定节奏；0 为关闭 |
+| `clickDelayJitterMs` | 350 | 候选稳定后再随机等待 0–N 毫秒才点击，避免固定节奏；0 为关闭（开屏广告只有 3–5 秒，不宜设太大） |
 | `clickCooldownJitter` | 0.4 | 点击冷却的随机波动比例，实际冷却 = `clickCooldown` × (1 ± jitter) 内的随机值 |
 | `detectImageOnlyButtons` | true | 广告层内纯图片跳过按钮的结构识别（角落 + 小尺寸 + 可交互） |
 | `positionFreeRuleMatch` | true | 已采集规则在文本仍匹配时忽略保存的坐标，用于满屏乱跑的跳过按钮；false 则要求位置一致 |
 | `scoreThreshold` | 5 | 自动点击阈值；文本 3 + 广告类名 3 = 6；文本 3 + 倒计时 2 = 5；广告层 3 + 角落 1 + 小按钮 1 = 5（纯图片按钮）；已采集规则 5 |
 | `scanIntervalMs` | 250 | 扫描间隔毫秒 |
-| `stableDuration` | 0.25 | 同一候选需连续稳定可见的时长 |
-| `userTouchQuiet` | 1.5 | 用户触摸后静默时长 |
+| `stableDuration` | 0.15 | 同一候选需连续稳定可见的时长（略小于扫描间隔，下一轮扫描即可点击） |
+| `userTouchQuiet` | 1.5 | 用户真实触摸后的静默时长 |
+| `launchTouchQuiet` | 0.5 | 冷启动 / 回到前台后的静默时长（开屏广告紧随启动出现，只需避开启动瞬间） |
+| `configVersion` | 2 | 配置结构版本；旧版 config.json 首次加载时自动迁移（`stableDuration` 0.25→0.15、`clickDelayJitterMs` 上限 350、删除废弃键） |
 | `clickCooldown` | 2.0 | 两次点击冷却 |
 | `maxPerMinute` | 6 | 每分钟点击上限 |
-| `verifyDelay` | 0.9 | 第二次校验延迟（0.4s 已先做一次快速校验） |
+| `verifyDelay` | 0.9 | 第二次校验延迟；仅对“真实触摸点击且命中链上有可用 `UIControl`”生效，其余情况 0.4–0.5s 即判失败升级 |
 | `waitCountdownBeforeClick` | false | 仅在“跳过”倒计时 ≤1 时才点击；默认 false（立即点并按策略快速升级） |
 | `enableSemanticFallback` | true | 允许最后一级语义兜底（在广告 SDK 对象上调用无参 skip/close/dismiss 方法）；false 则跳过该级 |
 | `ruleFailureWarnThreshold` | 5 | 连续校验失败达到多少次后写一条告警日志；规则不会自动停用，仍会换落点重试 |
@@ -152,7 +154,7 @@ bash scripts/build.sh
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `touchsynth` / `waitCountdown` / `semanticFallback`）、`hint: TouchSynth is NOT loaded`、`TouchSynth diagnostics`、`TouchSynth verbose logging enabled`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`next strategy for ... step X -> Y`、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify FAILED`、`rule saved`、`rule failed N times in a row`。
+- 常用事件：`started`（含 `clickMode` / `touchsynth` / `waitCountdown` / `semanticFallback`）、`hint: TouchSynth is NOT loaded`、`TouchSynth diagnostics`、`TouchSynth verbose logging enabled`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`。
 
 ## 兼容性与限制
 
@@ -173,9 +175,9 @@ bash scripts/build.sh
 | 自动点击不触发 / 找不到跳过按钮 | 先看 `started` 行 `touchsynth=YES/NO`：`NO` 说明 `libTouchSynth.dylib` 没注入，非 `UIControl` 的跳过控件（如优量汇开屏）会一直 `click not dispatched`。再看日志里的 `top candidates`（每 2 秒前 3 名，含低分候选）：目标按钮是否存在、分数差多少、是否被记了 `整屏容器`；没有候选则看 `no candidate; windows: ...` 的 `adLayer=0`（广告层信号不足，常见于 WebView、Flutter/Unity 自绘，把这几行日志发给开发者） |
 | 自动点击不触发 | 看候选分数是否 ≥ `scoreThreshold`；看是否命中 `riskyWords`；看是否在 `ScrollView` 内被扣分；调低阈值或改用教学采集 |
 | 跳过按钮满屏乱跑不触发 | 确认使用 v0.1.2+；日志里规则命中应带 `位置已变`，或出现 `pending view changed (moving/re-created)`；若按钮没有可识别文本（纯图片/手势），需开启 `enableGestureFallback` 并重新采集 |
-| 点击后 `verify FAILED` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；`verify: same candidate still present after click` 表示按钮被重建/还在，属失败重试；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |
-| 点掉一层广告后又弹一层，日志 `CLICK method=control` 且 `touchsynth=NO` | 广告 SDK 判定为机器点击。按上文“真实触摸点击”同时注入 `libTouchSynth.dylib`，重启后确认 `started` 行为 `touchsynth=YES`，`CLICK` 行为 `method=touchsynth`；若仍被识别，检查 `TouchSynth diagnostics` 是否有 `event` 相关项为 0，并查看 `verify FAILED` 后的 `hint:` 日志 |
-| 提示“规则连续失败已停用” | 这是 v0.1.1–v0.1.5 的行为，v0.1.6 起规则不再自动停用，失败只告警并换随机落点/时长重试。旧版若只剩 `controlClass` 为 `UIWindow`、`rawText` 为空、`relFrame` 为 `[0,0,1,1]` 的规则，那是教学采偏的废规则，v0.1.5+ 启动时会自动丢弃。若升级后仍有点不掉的情况：`verify FAILED: control still visible` 看 `CLICK method=` 是否 `control`（应注入 TouchSynth）；`verify: same candidate still present after click` 表示同一层内按钮还在，查看 `CLICK` 的类名/文本/坐标是否点对；连续多层广告会记 `NEW layer` 并继续点新层 |
+| 点击后 `verify failed` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；`verify: same candidate still present after click` 表示按钮被重建/还在，属失败重试；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |
+| 点掉一层广告后又弹一层，日志 `CLICK method=control` 且 `touchsynth=NO` | 广告 SDK 判定为机器点击。按上文“真实触摸点击”同时注入 `libTouchSynth.dylib`，重启后确认 `started` 行为 `touchsynth=YES`，`CLICK` 行为 `method=touchsynth`；若仍被识别，检查 `TouchSynth diagnostics` 是否有 `event` 相关项为 0，并查看 `verify failed` 后的 `hint:` 日志 |
+| 提示“规则连续失败已停用” | 这是 v0.1.1–v0.1.5 的行为，v0.1.6 起规则不再自动停用，失败只告警并换随机落点/时长重试。旧版若只剩 `controlClass` 为 `UIWindow`、`rawText` 为空、`relFrame` 为 `[0,0,1,1]` 的规则，那是教学采偏的废规则，v0.1.5+ 启动时会自动丢弃。若升级后仍有点不掉的情况：`verify failed: control still visible` 看 `CLICK method=` 是否 `control`（应注入 TouchSynth）；`verify: same candidate still present after click` 表示同一层内按钮还在，查看 `CLICK` 的类名/文本/坐标是否点对；连续多层广告会记 `NEW layer` 并继续点新层 |
 | 注入 `libTouchSynth.dylib` 后 App 闪退 | 先只注入 `AdAutoClicker.dylib` 确认是否本插件问题；再单独注入 `libTouchSynth.dylib` 观察。TouchSynth 依赖私有 UIKit 细节，iOS 小版本差异或 App 自身保护都可能导致不稳定，可移除它退回 `method=control` |
 | 注入后 App 闪退 | 在 TrollFools 里移除本插件确认恢复；该 App 可能不适合注入，或需要换用解密后的 TrollStore 版本 |
 | App 更新后失效 | 正常现象，重新用 TrollFools 注入 dylib，已有规则保留 |

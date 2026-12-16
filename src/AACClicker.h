@@ -29,6 +29,16 @@ typedef NS_ENUM(NSInteger, AACClickStrategyStep) {
 /// Turns on TouchSynth's own verbose logging (NSLog "[TouchSynth] ...") once, when available.
 + (void)enableTouchSynthVerboseLogging;
 
+/// YES when the hit-test ancestor chain of the target contains an enabled UIControl (for such
+/// targets a real-touch tap may need a slower dismissal check before it is declared failed).
++ (BOOL)targetChainHasEnabledControl:(UIView *)view;
+
+/// YES when the target's hit-test chain has NO enabled UIControl but DOES have an ad-SDK custom
+/// gesture recognizer (e.g. GDTSystemGestureRecognizer). Real-touch taps are ignored by such
+/// recognizers, so strategy step 0 is promoted to gesture feed instead of burning seconds on
+/// touchsynth retaps (v0.2.0).
++ (BOOL)preferGestureFeedAtView:(UIView *)view;
+
 /// Dispatches a click on the main thread using the given strategy step (see AACClickStrategyStep).
 /// clickMode: "auto" (TouchSynth if loaded, otherwise control events), "touchsynth" (same as auto),
 ///            "control" (always sendActionsForControlEvents:, never TouchSynth).

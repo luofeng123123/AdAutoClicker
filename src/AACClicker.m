@@ -454,6 +454,73 @@ static void AACCollectChainGestures(UIView *start,
     }
 }
 
+/// UIKit's stock recognizer families. Anything else on the chain is an app/SDK custom recognizer
+/// (e.g. GDTSystemGestureRecognizer) whose behaviour a real-touch tap does not reliably trigger.
+static BOOL AACIsBuiltinGestureFamily(UIGestureRecognizer *gesture) {
+    return [gesture isKindOfClass:[UITapGestureRecognizer class]] ||
+           [gesture isKindOfClass:[UIPanGestureRecognizer class]] ||
+           [gesture isKindOfClass:[UIPinchGestureRecognizer class]] ||
+           [gesture isKindOfClass:[UIRotationGestureRecognizer class]] ||
+           [gesture isKindOfClass:[UISwipeGestureRecognizer class]] ||
+           [gesture isKindOfClass:[UILongPressGestureRecognizer class]];
+}
+
+static UIView *AACHitViewAtCenter(UIView *view) {
+    UIWindow *window = view.window;
+    if (!window) {
+        return view;
+    }
+    CGPoint centerInWindow = [view convertPoint:CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds))
+                                         toView:window];
+    if (!CGRectContainsPoint(window.bounds, centerInWindow)) {
+        return view;
+    }
+    return [window hitTest:centerInWindow withEvent:nil] ?: view;
+}
+
++ (BOOL)targetChainHasEnabledControl:(UIView *)view {
+    if (!view) {
+        return NO;
+    }
+    UIView *cursor = AACHitViewAtCenter(view);
+    NSInteger steps = 0;
+    while (cursor && steps < 16) {
+        if (![cursor isKindOfClass:[UIWindow class]] && cursor.userInteractionEnabled &&
+            [cursor isKindOfClass:[UIControl class]] && ((UIControl *)cursor).enabled) {
+            return YES;
+        }
+        cursor = cursor.superview;
+        steps++;
+    }
+    return NO;
+}
+
++ (BOOL)preferGestureFeedAtView:(UIView *)view {
+    if (!view || ![NSThread isMainThread]) {
+        return NO;
+    }
+    if ([self targetChainHasEnabledControl:view]) {
+        return NO;
+    }
+    UIView *hit = AACHitViewAtCenter(view);
+    NSMutableArray<UIGestureRecognizer *> *gestures = [NSMutableArray array];
+    NSMutableArray<UIView *> *owners = [NSMutableArray array];
+    AACCollectChainGestures(hit, gestures, owners);
+    for (UIGestureRecognizer *gesture in gestures) {
+        if (AACIsBuiltinGestureFamily(gesture)) {
+            // Standard recognizers (tap/pan/...) react to a normal real-touch tap, except a tap
+            // recognizer with no target/action that only overrides its own state machine.
+            if ([gesture isKindOfClass:[UITapGestureRecognizer class]] &&
+                AACGestureTargetDescriptions(gesture).count == 0) {
+                return YES;
+            }
+            continue;
+        }
+        return YES;
+    }
+    return NO;
+}
+
 /// Feeds a synthesized touch into the non-system gesture recognizers on the hit view's ancestor
 /// chain, letting each recognizer run its own state machine so location-based handlers (e.g. a
 /// root-view tap that distinguishes the skip rect from the ad body) receive a real location.

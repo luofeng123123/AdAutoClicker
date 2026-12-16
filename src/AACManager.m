@@ -156,7 +156,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
     [self installSendEventHook];
 
     self.scanner = [[AACScanner alloc] init];
-    self.lastUserTouch = CACurrentMediaTime();
+    [self resetTouchQuietForLaunch];
     self.overlay = [[AACOverlay alloc] initWithConfig:self.config delegate:self];
     if ([self.config boolForKey:@"showFloatingBall"]) {
         [self.overlay install];
@@ -209,6 +209,15 @@ static UIView *AACTopLevelContainer(UIView *view) {
     }
 }
 
+/// A cold launch is followed almost immediately by the app's splash ad, so the full user-touch
+/// quiet period would eat the first second of a ~5s splash. Launches only wait launchTouchQuiet
+/// (default 0.5s); real finger touches still wait the full userTouchQuiet.
+- (void)resetTouchQuietForLaunch {
+    NSTimeInterval quiet = MAX(0.0, [self.config doubleForKey:@"userTouchQuiet"]);
+    NSTimeInterval launchQuiet = MIN(quiet, MAX(0.0, [self.config doubleForKey:@"launchTouchQuiet"]));
+    self.lastUserTouch = CACurrentMediaTime() - (quiet - launchQuiet);
+}
+
 - (void)installSendEventHook {
     static BOOL installed = NO;
     if (installed) {
@@ -229,7 +238,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
 #pragma mark - Notifications
 
 - (void)appDidBecomeActive:(NSNotification *)notification {
-    self.lastUserTouch = CACurrentMediaTime();
+    [self resetTouchQuietForLaunch];
     [self resetPending];
 }
 
@@ -458,12 +467,31 @@ static UIView *AACTopLevelContainer(UIView *view) {
         step = AACClickStrategyTouchSynth; // semantic fallback disabled: restart the cycle
         self.strategyStep = step;
     }
-    NSString *mechanism = [AACClicker performClickOnView:tapView
-                                           strategyStep:step
-                                    allowGestureFallback:allowGesture
-                                               clickMode:clickMode];
+    NSString *mechanism = @"";
+    if (step == AACClickStrategyTouchSynth && ![clickMode isEqualToString:@"control"] &&
+        [AACClicker preferGestureFeedAtView:tapView]) {
+        // The target is handled by an ad-SDK gesture recognizer with no UIControl on its chain
+        // (e.g. GDT splash: GDTSystemGestureRecognizer on GDTDLRootView). Real-touch taps at
+        // step 0/1 are ignored there, so feed the recognizer directly instead of burning ~1.5s.
+        mechanism = [AACClicker performClickOnView:tapView
+                                      strategyStep:AACClickStrategyGestureFeed
+                              allowGestureFallback:allowGesture
+                                         clickMode:clickMode];
+        if (mechanism.length > 0) {
+            AACLogI(@"gesture-feed first: %@ chain has an ad-SDK gesture recognizer and no enabled "
+                    @"UIControl (step 0 -> 3)", clickClass);
+            step = AACClickStrategyGestureFeed;
+            self.strategyStep = step;
+        }
+    }
     if (mechanism.length == 0) {
-        AACLogE(@"click not dispatched: %@ (step=%ld countdown=%ld clickMode=%@ touchsynth=%@)",
+        mechanism = [AACClicker performClickOnView:tapView
+                                      strategyStep:step
+                               allowGestureFallback:allowGesture
+                                          clickMode:clickMode];
+    }
+    if (mechanism.length == 0) {
+        AACLogD(@"click not dispatched: %@ (step=%ld countdown=%ld clickMode=%@ touchsynth=%@)",
                 clickKey, (long)step, (long)clickCountdown, clickMode,
                 [AACClicker isTouchSynthAvailable] ? @"YES" : @"NO");
         if (rule) {
@@ -547,14 +575,25 @@ static UIView *AACTopLevelContainer(UIView *view) {
     }
     self.strategyStep = nextStep;
     // Splash ads close on their own within ~5s, so the next strategy must run right away instead
-    // of waiting for the normal cooldown / stability / jitter delays.
+    // of waiting for the normal cooldown / stability / jitter delays. The scan timer only ticks
+    // every scanIntervalMs (250ms), which would otherwise quantize the 0.05s delay up to ~0.3s,
+    // so kick an extra tick ourselves.
     NSTimeInterval now = CACurrentMediaTime();
     self.fastEscalation = YES;
     self.fastEscalationKey = clickKey;
-    self.fastEscalationAt = now + 0.12;
-    self.nextClickAllowedTime = now + 0.10;
+    self.fastEscalationAt = now + 0.05;
+    self.nextClickAllowedTime = now + 0.05;
     [self resetPending];
-    AACLogI(@"next strategy for %@: step %ld -> %ld (fast retry)", clickKey, (long)step, (long)nextStep);
+    if (nextStep == AACClickStrategyTouchSynth) {
+        AACLogE(@"all click strategies failed for %@; restarting from step 0", clickKey);
+        [self.overlay showToast:@"点击后控件未消失，换方式重试"];
+    } else {
+        AACLogD(@"next strategy for %@: step %ld -> %ld (fast retry)", clickKey, (long)step, (long)nextStep);
+    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.06 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf tick];
+    });
 }
 
 /// Verifies a click at 0.4s and (when still visible) again at verifyDelay, then either marks the
@@ -630,10 +669,15 @@ static UIView *AACTopLevelContainer(UIView *view) {
         return;
     }
 
-    // Still visible: step 0 gets a second look at verifyDelay before declaring failure. Escalated
-    // steps fail fast so the next strategy can run before the splash ad auto-closes.
+    // Still visible: a real touch on a chain that actually has a UIControl may simply dismiss with
+    // an animation slower than 0.4s, so give it a second look at verifyDelay. Everything else
+    // (SDK gesture recognizers, plain views, escalated steps) fails fast at 0.4-0.5s so the next
+    // strategy runs while the splash ad is still up.
     NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
-    if (round == 0 && step == AACClickStrategyTouchSynth && verifyDelay > firstVerifyDelay + 0.05) {
+    BOOL slowDismissPossible = (step == AACClickStrategyTouchSynth &&
+                                [mechanism isEqualToString:@"touchsynth"] &&
+                                [AACClicker targetChainHasEnabledControl:clickedView]);
+    if (round == 0 && slowDismissPossible && verifyDelay > firstVerifyDelay + 0.05) {
         AACLogD(@"verify: still visible %.1fs after click, re-checking at %.1fs",
                 firstVerifyDelay, verifyDelay);
         __weak typeof(self) weakSelf = self;
@@ -660,7 +704,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
         return;
     }
 
-    AACLogE(@"verify FAILED: control still visible (%@) method=%@ step=%ld countdown=%ld",
+    AACLogD(@"verify failed: control still visible (%@) method=%@ step=%ld countdown=%ld",
             clickKey, mechanism, (long)step, (long)clickCountdown);
     if ([mechanism isEqualToString:@"control"] && ![AACClicker isTouchSynthAvailable]) {
         // Typical symptom of anti-automation: the ad SDK ignores/fakes a synthetic control event
@@ -675,7 +719,6 @@ static UIView *AACTopLevelContainer(UIView *view) {
     // Not a dead end: the next attempt uses the next strategy (fresh point -> response chain ->
     // semantic skip/close) and a fresh random point/timing after the randomized cooldown.
     [self advanceStrategyAfterFailureForKey:clickKey step:step];
-    [self.overlay showToast:@"点击后控件未消失，换方式重试"];
 }
 
 - (void)markRuleSuccess:(NSMutableDictionary *)rule {
