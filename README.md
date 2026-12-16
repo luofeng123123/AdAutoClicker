@@ -9,7 +9,8 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 - 悬浮球菜单：采集目标按钮（教学）、开关自动点击、查看日志、分享配置/规则/日志、清空本 App 规则
 - 悬浮球/教学窗口层级：基础为 `UIWindowLevelAlert + 1000`，并在每次扫描、窗口变为可见时取当前最高 App 窗口（排除系统键盘/文本窗口）再 +100，自动盖住穿山甲/优量汇等用独立 `UIWindow` 展示的开屏广告；教学窗口始终比悬浮球再高 100
 - 扫描所有可见 App 窗口（排除插件自己的悬浮球/教学窗口），按评分挑选广告里的关闭/跳过控件
-- 评分信号：目标文本（跳过/关闭/Skip/Close/×/我知道了/以后再说…）、倒计时文本、广告 SDK 类名关键词、已采集规则（类名 + 父级类名链 + VC 类 + 文本 + 相对位置）
+- 评分信号：目标文本（+3）、精确目标（+1）、倒计时文本（+2）、广告 SDK 类名关键词（+3）、高层级独立窗口（+1）、已采集规则（+5，类名 + 父级类名链 + VC 类 + 文本匹配后不要求固定坐标）
+- 满屏乱跑的跳过按钮：候选身份不含坐标与倒计时数字（`跳过 3` / `跳过` 视为同一候选）；按钮被移动、重建或改文字只切换跟踪的最新视图，不重置稳定计时；点击后 0.9s 校验时若同身份候选仍存在则判为失败（避免按钮重建造成“假成功”）
 - 高风险词一票否决（支付/购买/开通/订阅/下载/安装/允许/同意/授权/登录/领取/抽奖及英文对应词）
 - 防误触：默认观察模式；App 在前台才扫描；用户最近 1.5s 有触摸不点击；控件需稳定可见 0.25s；点击冷却 2s；每分钟最多 6 次；仅对滚动容器外的控件打分；点击后 0.9s 校验控件是否消失，连续失败 3 次自动停用该规则
 - 每种数据都在宿主 App 沙盒内：`Documents/AdAutoClicker/{config.json, rules.json, logs/}`
@@ -80,7 +81,8 @@ bash scripts/build.sh
 | `showToast` / `showLaunchToast` | true | 点击结果/启动提示 |
 | `allowSystemApps` | false | 默认跳过 bundleId 以 `com.apple.` 开头的系统 App |
 | `enableGestureFallback` | false | 允许对非 UIControl 的手势视图调用私有 target/action（实验性） |
-| `scoreThreshold` | 5 | 自动点击阈值；文本 3 + 广告类名 3 = 6，或文本 3 + 倒计时 2 = 5，或规则 5 |
+| `positionFreeRuleMatch` | true | 已采集规则在文本仍匹配时忽略保存的坐标，用于满屏乱跑的跳过按钮；false 则要求位置一致 |
+| `scoreThreshold` | 5 | 自动点击阈值；文本 3 + 广告类名 3 = 6；文本 3 + 精确目标 1 + 高层级窗口 1 = 5；文本 3 + 倒计时 2 = 5；已采集规则 5 |
 | `scanIntervalMs` | 250 | 扫描间隔毫秒 |
 | `stableDuration` | 0.25 | 同一候选需连续稳定可见的时长 |
 | `userTouchQuiet` | 1.5 | 用户触摸后静默时长 |
@@ -137,6 +139,7 @@ bash scripts/build.sh
 | 启动后没有悬浮球 | 看 TrollFools 是否注入成功；看沙盒 `Documents/AdAutoClicker/logs` 是否有 `started`；系统 App 需把 `allowSystemApps` 改为 true 并重启 App |
 | 日志有 `would-click` 但没点 | 正常，当前是观察模式；点悬浮球开启自动点击，或保存规则时会自动开启 |
 | 自动点击不触发 | 看候选分数是否 ≥ `scoreThreshold`；看是否命中 `riskyWords`；看是否在 `ScrollView` 内被扣分；调低阈值或改用教学采集 |
-| 点击后 `verify FAILED` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |
+| 跳过按钮满屏乱跑不触发 | 确认使用 v0.1.2+；日志里规则命中应带 `位置已变`，或出现 `pending view changed (moving/re-created)`；若按钮没有可识别文本（纯图片/手势），需开启 `enableGestureFallback` 并重新采集 |
+| 点击后 `verify FAILED` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；`verify: same candidate still present after click` 表示按钮被重建/还在，属失败重试；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |
 | 注入后 App 闪退 | 在 TrollFools 里移除本插件确认恢复；该 App 可能不适合注入，或需要换用解密后的 TrollStore 版本 |
 | App 更新后失效 | 正常现象，重新用 TrollFools 注入 dylib，已有规则保留 |

@@ -45,6 +45,8 @@
         @"showLaunchToast": @YES,
         @"allowSystemApps": @NO,
         @"enableGestureFallback": @NO,
+        // When a taught rule's text matches, ignore its saved position (roaming skip buttons).
+        @"positionFreeRuleMatch": @YES,
 
         @"scoreThreshold": @5,
         @"scanIntervalMs": @250,

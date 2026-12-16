@@ -9,6 +9,31 @@ static NSString *AACTextBase(NSString *normalized) {
     return [normalized substringToIndex:range.location];
 }
 
+/// Stable identity token for a candidate, intentionally independent of position and countdown digits.
+/// "跳过 3" / "跳过#" / "跳过#秒" -> "跳过"; "#s跳过" -> "跳过".
+static NSString *AACActionToken(NSString *normalized) {
+    if (normalized.length == 0) {
+        return @"";
+    }
+    NSString *base = AACTextBase(normalized);
+    if (base.length > 0) {
+        return base;
+    }
+    NSRange hash = [normalized rangeOfString:@"#"];
+    if (hash.location == NSNotFound) {
+        return normalized;
+    }
+    NSString *rest = [normalized substringFromIndex:hash.location + 1];
+    rest = [rest stringByReplacingOccurrencesOfString:@"#" withString:@""];
+    for (NSString *unit in @[@"秒后", @"s后", @"秒", @"s"]) {
+        if ([rest hasPrefix:unit] && rest.length > unit.length) {
+            rest = [rest substringFromIndex:unit.length];
+            break;
+        }
+    }
+    return rest;
+}
+
 /// Tolerant comparison for countdown texts such as "跳过 3" -> "跳过#" vs taught "跳过".
 static BOOL AACTextsCompatible(NSString *candidate, NSString *rule) {
     if (rule.length == 0) {
@@ -80,20 +105,32 @@ static BOOL AACHasCountdown(NSString *normalized) {
     }
 
     BOOL textHit = NO;
+    BOOL exactTextHit = NO;
+    NSString *actionToken = AACActionToken(normText);
     if (normText.length > 0) {
         for (NSString *target in [config arrayForKey:@"targetTexts"]) {
             if (![target isKindOfClass:[NSString class]]) {
                 continue;
             }
             NSString *normalizedTarget = AACNormalizeText(target);
-            if (normalizedTarget.length > 0 && [normText containsString:normalizedTarget]) {
+            if (normalizedTarget.length == 0) {
+                continue;
+            }
+            if ([normText containsString:normalizedTarget]) {
                 textHit = YES;
+                if ([normText isEqualToString:normalizedTarget] || [actionToken isEqualToString:normalizedTarget]) {
+                    exactTextHit = YES;
+                }
+            }
+            if (textHit && exactTextHit) {
                 break;
             }
         }
     }
 
     BOOL countdown = AACHasCountdown(normText);
+    // A splash ad that lives in its own window above UIWindowLevelNormal; main app content is normally level 0.
+    BOOL highLevelWindow = window.windowLevel > 0.5;
 
     NSArray<NSString *> *ancestors = AACAncestorClasses(view);
     NSString *viewControllerClass = AACViewControllerClassForView(view);
@@ -132,6 +169,10 @@ static BOOL AACHasCountdown(NSString *normalized) {
         score += 3.0;
         [reasons addObject:@"文本命中"];
     }
+    if (exactTextHit) {
+        score += 1.0;
+        [reasons addObject:@"精确目标"];
+    }
     if (countdown) {
         score += 2.0;
         [reasons addObject:@"倒计时"];
@@ -140,9 +181,14 @@ static BOOL AACHasCountdown(NSString *normalized) {
         score += 3.0;
         [reasons addObject:@"广告类名"];
     }
+    if (highLevelWindow) {
+        score += 1.0;
+        [reasons addObject:@"高层级窗口"];
+    }
 
     // Taught rules: class + ancestor chain + VC + text + relative frame.
     NSMutableDictionary *matchedRule = nil;
+    BOOL ruleFrameMatched = YES;
     NSString *className = NSStringFromClass([view class]);
     NSString *a11yId = view.accessibilityIdentifier ?: @"";
     NSSet<NSString *> *ancestorSet = [NSSet setWithArray:ancestors];
@@ -180,9 +226,12 @@ static BOOL AACHasCountdown(NSString *normalized) {
             continue;
         }
         NSString *ruleText = rule[@"textNorm"];
-        if ([ruleText isKindOfClass:[NSString class]] && ruleText.length > 0 && !AACTextsCompatible(normText, ruleText)) {
+        BOOL ruleHasText = [ruleText isKindOfClass:[NSString class]] && ruleText.length > 0;
+        if (ruleHasText && !AACTextsCompatible(normText, ruleText)) {
             continue;
         }
+
+        BOOL frameMatches = YES;
         NSArray *ruleFrame = rule[@"relFrame"];
         if ([ruleFrame isKindOfClass:[NSArray class]] && ruleFrame.count == 4) {
             CGFloat rx = [ruleFrame[0] doubleValue];
@@ -194,13 +243,22 @@ static BOOL AACHasCountdown(NSString *normalized) {
             CGFloat rcx = rx + rw * 0.5;
             CGFloat rcy = ry + rh * 0.5;
             if (fabs(cx - rcx) > 0.12 || fabs(cy - rcy) > 0.12) {
-                continue;
+                frameMatches = NO;
             }
             if (fabs(relativeFrame.size.width - rw) > 0.12 || fabs(relativeFrame.size.height - rh) > 0.12) {
+                frameMatches = NO;
+            }
+        }
+        if (!frameMatches) {
+            // Roaming skip buttons: when the control carries the taught text, class + ancestor/VC checks
+            // are strong enough, so a moved position must NOT invalidate the rule.
+            BOOL allowPositionFree = ruleHasText && [config boolForKey:@"positionFreeRuleMatch"];
+            if (!allowPositionFree) {
                 continue;
             }
         }
         matchedRule = rule;
+        ruleFrameMatched = frameMatches;
         break;
     }
 
@@ -208,6 +266,9 @@ static BOOL AACHasCountdown(NSString *normalized) {
         score += 5.0;
         NSString *ruleName = matchedRule[@"name"];
         [reasons addObject:[NSString stringWithFormat:@"规则:%@", [ruleName isKindOfClass:[NSString class]] && ruleName.length > 0 ? ruleName : @"未命名"]];
+        if (!ruleFrameMatched) {
+            [reasons addObject:@"位置已变"];
+        }
     } else if (inScrollView) {
         score -= 5.0;
         [reasons addObject:@"位于滚动容器"];
@@ -218,10 +279,10 @@ static BOOL AACHasCountdown(NSString *normalized) {
     match.score = score;
     match.rule = matchedRule;
     match.reason = reasons.count > 0 ? [reasons componentsJoinedByString:@"+"] : @"无信号";
-    match.key = [NSString stringWithFormat:@"%@|%@|%.2f,%.2f,%.2f,%.2f",
-                 className, normText,
-                 relativeFrame.origin.x, relativeFrame.origin.y,
-                 relativeFrame.size.width, relativeFrame.size.height];
+    // Identity ignores coordinates and countdown digits so a moving / re-created skip button keeps
+    // the same pending key instead of resetting the stability timer forever.
+    NSString *ruleToken = matchedRule ? ([matchedRule[@"name"] isKindOfClass:[NSString class]] ? matchedRule[@"name"] : @"rule") : @"-";
+    match.key = [NSString stringWithFormat:@"%@|%@|%@|%@", className, actionToken, viewControllerClass, ruleToken];
     return match;
 }
 

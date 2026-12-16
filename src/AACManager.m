@@ -261,12 +261,18 @@
         return;
     }
 
-    if (![best.key isEqualToString:self.pendingKey ?: @""] || self.pendingView != best.view) {
+    if (![best.key isEqualToString:self.pendingKey ?: @""]) {
         self.pendingKey = best.key;
         self.pendingView = best.view;
         self.pendingSince = now;
         AACLogD(@"pending score=%.1f %@ (%@)", best.score, best.key, best.reason);
         return;
+    }
+    if (self.pendingView != best.view) {
+        // Roaming skip button: the view was re-created at another position (or another
+        // same-signature control took over). Keep the stability timer and track the newest view.
+        self.pendingView = best.view;
+        AACLogD(@"pending view changed (moving/re-created): %@", best.key);
     }
     if ((now - self.pendingSince) < [self.config doubleForKey:@"stableDuration"]) {
         return;
@@ -283,6 +289,7 @@
     NSString *clickText = AACExtractText(view);
     CGRect clickFrame = AACRelativeFrame(view, view.window);
     CGFloat clickScore = best.score;
+    CGFloat clickThreshold = threshold;
     [self resetPending];
 
     BOOL allowGesture = [self.config boolForKey:@"enableGestureFallback"];
@@ -316,6 +323,18 @@
             CGRect visibleRect = [clickedView convertRect:clickedView.bounds toView:clickedView.window];
             if (!CGRectIntersectsRect(visibleRect, clickedView.window.bounds)) {
                 gone = YES;
+            }
+        }
+        if (gone) {
+            // A roaming button may be re-created every second. If a fresh control with the same
+            // identity is still on screen, the ad was NOT dismissed -> count as failure.
+            NSArray<AACMatch *> *afterMatches = [strongSelf.scanner scanWithConfig:strongSelf.config];
+            for (AACMatch *match in afterMatches) {
+                if (match.score >= clickThreshold && [match.key isEqualToString:clickKey]) {
+                    gone = NO;
+                    AACLogD(@"verify: same candidate still present after click: %@", clickKey);
+                    break;
+                }
             }
         }
         if (gone) {
