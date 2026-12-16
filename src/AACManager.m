@@ -95,9 +95,12 @@ static UIView *AACTopLevelContainer(UIView *view) {
 @property (nonatomic, copy) NSString *strategyKey;
 @property (nonatomic, assign) NSInteger strategyStep;
 @property (nonatomic, assign) NSTimeInterval lastCandidateSeenTime;
-@property (nonatomic, copy) NSString *countdownRetryKey;
-@property (nonatomic, assign) BOOL countdownRetryArmed;
 @property (nonatomic, assign) NSTimeInterval lastCountdownWaitLogTime;
+// After a failed attempt the next strategy is tried almost immediately (a splash ad only lives
+// for a few seconds, so waiting the full cooldown would mean steps 1-3 never run before it closes).
+@property (nonatomic, assign) BOOL fastEscalation;
+@property (nonatomic, copy) NSString *fastEscalationKey;
+@property (nonatomic, assign) NSTimeInterval fastEscalationAt;
 @end
 
 @implementation AACManager
@@ -348,8 +351,8 @@ static UIView *AACTopLevelContainer(UIView *view) {
         if (self.strategyKey && (now - self.lastCandidateSeenTime) > 2.0) {
             self.strategyKey = nil;
             self.strategyStep = 0;
-            self.countdownRetryKey = nil;
-            self.countdownRetryArmed = NO;
+            self.fastEscalation = NO;
+            self.fastEscalationKey = nil;
         }
         NSTimeInterval contextInterval = MAX(1.0, [self.config doubleForKey:@"observeLogInterval"]);
         if ((now - self.lastNoCandidateLogTime) >= contextInterval && self.scanner.lastAdContexts.count > 0) {
@@ -378,25 +381,33 @@ static UIView *AACTopLevelContainer(UIView *view) {
         return;
     }
 
-    if (![best.key isEqualToString:self.pendingKey ?: @""]) {
-        self.pendingKey = best.key;
-        self.pendingView = best.view;
-        self.pendingSince = now;
-        // Random extra wait before tapping (0 .. clickDelayJitterMs): breaks the fixed
-        // "ad appears -> click at exactly N ms" timing pattern that anti-bot SDKs look for.
-        NSInteger jitterMs = MAX(0, [self.config integerForKey:@"clickDelayJitterMs"]);
-        self.pendingJitter = jitterMs > 0 ? (NSTimeInterval)arc4random_uniform((uint32_t)jitterMs + 1) / 1000.0 : 0.0;
-        AACLogD(@"pending score=%.1f %@ (%@) jitter=%.0fms", best.score, best.key, best.reason, self.pendingJitter * 1000.0);
-        return;
-    }
-    if (self.pendingView != best.view) {
-        // Roaming skip button: the view was re-created at another position (or another
-        // same-signature control took over). Keep the stability timer and track the newest view.
-        self.pendingView = best.view;
-        AACLogD(@"pending view changed (moving/re-created): %@", best.key);
-    }
-    if ((now - self.pendingSince) < ([self.config doubleForKey:@"stableDuration"] + self.pendingJitter)) {
-        return;
+    BOOL fastRetry = (self.fastEscalation && [self.fastEscalationKey isEqualToString:best.key ?: @""] &&
+                      now >= self.fastEscalationAt);
+    if (fastRetry) {
+        // Previous strategy failed: try the next one right away, skipping stability/jitter waits.
+        self.fastEscalation = NO;
+        AACLogD(@"fast escalation retry for %@", best.key);
+    } else {
+        if (![best.key isEqualToString:self.pendingKey ?: @""]) {
+            self.pendingKey = best.key;
+            self.pendingView = best.view;
+            self.pendingSince = now;
+            // Random extra wait before tapping (0 .. clickDelayJitterMs): breaks the fixed
+            // "ad appears -> click at exactly N ms" timing pattern that anti-bot SDKs look for.
+            NSInteger jitterMs = MAX(0, [self.config integerForKey:@"clickDelayJitterMs"]);
+            self.pendingJitter = jitterMs > 0 ? (NSTimeInterval)arc4random_uniform((uint32_t)jitterMs + 1) / 1000.0 : 0.0;
+            AACLogD(@"pending score=%.1f %@ (%@) jitter=%.0fms", best.score, best.key, best.reason, self.pendingJitter * 1000.0);
+            return;
+        }
+        if (self.pendingView != best.view) {
+            // Roaming skip button: the view was re-created at another position (or another
+            // same-signature control took over). Keep the stability timer and track the newest view.
+            self.pendingView = best.view;
+            AACLogD(@"pending view changed (moving/re-created): %@", best.key);
+        }
+        if ((now - self.pendingSince) < ([self.config doubleForKey:@"stableDuration"] + self.pendingJitter)) {
+            return;
+        }
     }
     if (![self.config boolForKey:@"autoClickEnabled"]) {
         // Observation mode: keep the pending candidate so switching auto on does not need re-stabilizing.
@@ -429,14 +440,6 @@ static UIView *AACTopLevelContainer(UIView *view) {
         self.strategyStep = AACClickStrategyTouchSynth;
     }
     NSInteger step = self.strategyStep;
-    if (self.countdownRetryArmed && [self.countdownRetryKey isEqualToString:clickKey] &&
-        clickCountdown >= 0 && clickCountdown <= 1) {
-        // Earlier taps during the countdown failed: try one fresh touch tap when it is nearly over.
-        self.countdownRetryArmed = NO;
-        self.strategyStep = AACClickStrategyTouchSynth;
-        step = AACClickStrategyTouchSynth;
-        AACLogI(@"countdown reached %ld: retrying fresh touch tap on %@", (long)clickCountdown, clickKey);
-    }
 
     // Aim at the actual "跳过" text label instead of a plain container whose centre may be blank.
     UIView *tapView = AACTapTargetInView(view, [self.config arrayForKey:@"targetTexts"]) ?: view;
@@ -466,7 +469,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
         if (rule) {
             [self markRuleFailure:rule];
         }
-        [self advanceStrategyAfterFailureForKey:clickKey step:step countdown:clickCountdown];
+        [self advanceStrategyAfterFailureForKey:clickKey step:step];
         return;
     }
 
@@ -532,7 +535,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
     });
 }
 
-- (void)advanceStrategyAfterFailureForKey:(NSString *)clickKey step:(NSInteger)step countdown:(NSInteger)countdown {
+- (void)advanceStrategyAfterFailureForKey:(NSString *)clickKey step:(NSInteger)step {
     if (![self.strategyKey isEqualToString:clickKey ?: @""]) {
         self.strategyKey = clickKey;
         self.strategyStep = AACClickStrategyTouchSynth;
@@ -542,11 +545,15 @@ static UIView *AACTopLevelContainer(UIView *view) {
         nextStep = AACClickStrategyTouchSynth;
     }
     self.strategyStep = nextStep;
-    if (countdown > 1) {
-        self.countdownRetryKey = clickKey;
-        self.countdownRetryArmed = YES;
-    }
-    AACLogI(@"next strategy for %@: step %ld -> %ld", clickKey, (long)step, (long)nextStep);
+    // Splash ads close on their own within ~5s, so the next strategy must run right away instead
+    // of waiting for the normal cooldown / stability / jitter delays.
+    NSTimeInterval now = CACurrentMediaTime();
+    self.fastEscalation = YES;
+    self.fastEscalationKey = clickKey;
+    self.fastEscalationAt = now + 0.12;
+    self.nextClickAllowedTime = now + 0.10;
+    [self resetPending];
+    AACLogI(@"next strategy for %@: step %ld -> %ld (fast retry)", clickKey, (long)step, (long)nextStep);
 }
 
 /// Verifies a click at 0.4s and (when still visible) again at verifyDelay, then either marks the
@@ -616,8 +623,8 @@ static UIView *AACTopLevelContainer(UIView *view) {
         }
         self.strategyKey = nil;
         self.strategyStep = AACClickStrategyTouchSynth;
-        self.countdownRetryKey = nil;
-        self.countdownRetryArmed = NO;
+        self.fastEscalation = NO;
+        self.fastEscalationKey = nil;
         [self.overlay showToast:@"已自动点击"];
         return;
     }
@@ -665,7 +672,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
     }
     // Not a dead end: the next attempt uses the next strategy (fresh point -> response chain ->
     // semantic skip/close) and a fresh random point/timing after the randomized cooldown.
-    [self advanceStrategyAfterFailureForKey:clickKey step:step countdown:clickCountdown];
+    [self advanceStrategyAfterFailureForKey:clickKey step:step];
     [self.overlay showToast:@"点击后控件未消失，换方式重试"];
 }
 

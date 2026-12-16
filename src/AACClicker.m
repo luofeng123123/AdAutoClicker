@@ -149,8 +149,20 @@
         hit = [window hitTest:centerInWindow withEvent:nil];
     }
     UIView *start = hit ?: view;
-    AACLogI(@"response chain: hit=%@ target=%@",
-            NSStringFromClass([start class]), NSStringFromClass([view class]));
+    NSMutableArray<NSString *> *chainInfo = [NSMutableArray array];
+    UIView *probe = start;
+    NSInteger probeSteps = 0;
+    while (probe && probeSteps < 16) {
+        [chainInfo addObject:[NSString stringWithFormat:@"%@(g=%lu,c=%d)",
+                              NSStringFromClass([probe class]),
+                              (unsigned long)probe.gestureRecognizers.count,
+                              [probe isKindOfClass:[UIControl class]] ? 1 : 0]];
+        probe = probe.superview;
+        probeSteps++;
+    }
+    AACLogI(@"response chain: hit=%@ target=%@ chain=%@",
+            NSStringFromClass([start class]), NSStringFromClass([view class]),
+            [chainInfo componentsJoinedByString:@"<-"]);
 
     UIView *cursor = start;
     NSInteger steps = 0;
@@ -220,14 +232,26 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     static NSArray<NSString *> *blocked = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
-        blocked = @[ @"set", @"init", @"dealloc", @"dele", @"will", @"should", @"did", @"can", @"has",
-                     @"notif", @"observ", @"regist", @"gesture", @"recognizer", @"timer", @"layout",
-                     @"animat", @"enable", @"alpha", @"hidden", @"status", @"state", @"present", @"rotate" ];
+        blocked = @[ @"set", @"init", @"dealloc", @"dele", @"notif", @"observ", @"regist", @"gesture",
+                     @"recognizer", @"timer", @"layout", @"animat", @"enable", @"alpha", @"hidden",
+                     @"status", @"state", @"present", @"rotate" ];
     });
     for (NSString *word in blocked) {
         if ([lower hasPrefix:word] || [lower containsString:word]) {
             return -1;
         }
+    }
+    if ([lower hasPrefix:@"is"] || [lower hasPrefix:@"has"] || [lower hasPrefix:@"can"] ||
+        [lower hasPrefix:@"should"]) {
+        return -1;
+    }
+    // Delegate callbacks like splashAdDidClose / splashAdWillClose must never be invoked, but
+    // button handlers like skipButtonDidClick / closeButtonClicked are exactly what we want.
+    BOOL clickLike = ([lower containsString:@"click"] || [lower containsString:@"tap"] ||
+                      [lower containsString:@"action"] || [lower containsString:@"button"] ||
+                      [lower containsString:@"press"]);
+    if (([lower containsString:@"will"] || [lower containsString:@"did"]) && !clickLike) {
+        return -1;
     }
     return priority;
 }
@@ -279,8 +303,12 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     }
 
     NSMutableArray<NSArray *> *candidates = [NSMutableArray array];
+    NSMutableArray<NSString *> *probe = [NSMutableArray array];
+    NSMutableArray<NSString *> *objectNames = [NSMutableArray array];
     for (id obj in objects) {
-        Class cls = object_getClass(obj);
+        Class objCls = object_getClass(obj);
+        BOOL loggedObject = NO;
+        Class cls = objCls;
         NSInteger depth = 0;
         while (cls && depth < 8) {
             NSString *clsName = NSStringFromClass(cls) ?: @"";
@@ -290,10 +318,24 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
                 break;
             }
             if (AACClassLooksLikeAdSDK(cls)) {
+                if (!loggedObject) {
+                    [objectNames addObject:NSStringFromClass(objCls)];
+                    loggedObject = YES;
+                }
                 unsigned int count = 0;
                 Method *methods = class_copyMethodList(cls, &count);
                 for (unsigned int i = 0; i < count; i++) {
                     NSString *selName = NSStringFromSelector(method_getName(methods[i]));
+                    NSString *lower = selName.lowercaseString;
+                    BOOL keywordHit = ([lower containsString:@"skip"] || [lower containsString:@"close"] ||
+                                       [lower containsString:@"dismiss"] || [lower containsString:@"hidead"] ||
+                                       [lower containsString:@"removead"] || [lower containsString:@"exitad"]);
+                    if (keywordHit && probe.count < 30) {
+                        NSString *tag = [NSString stringWithFormat:@"%@.%@", NSStringFromClass(cls), selName];
+                        if (![probe containsObject:tag]) {
+                            [probe addObject:tag];
+                        }
+                    }
                     NSInteger priority = AACSemanticSelectorPriority(selName);
                     if (priority >= 0) {
                         [candidates addObject:@[@(priority), obj, selName]];
@@ -307,8 +349,12 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
             depth++;
         }
     }
+    AACLogI(@"semantic fallback: ad objects=[%@] matches=%lu probe=[%@]",
+            [objectNames componentsJoinedByString:@","],
+            (unsigned long)candidates.count,
+            [probe componentsJoinedByString:@","]);
     if (candidates.count == 0) {
-        AACLogD(@"semantic fallback: no skip/close selector found on ad-SDK objects (%lu objects)",
+        AACLogD(@"semantic fallback: no zero-arg skip/close selector found on ad-SDK objects (%lu objects)",
                 (unsigned long)objects.count);
         return @"";
     }
