@@ -440,8 +440,9 @@ static void AACCollectChainGestures(UIView *start,
                     continue;
                 }
                 NSString *name = NSStringFromClass([gesture class]) ?: @"";
-                if ([name hasPrefix:@"_UI"] || [name containsString:@"SystemGesture"] ||
-                    [name containsString:@"Edge"] || [name containsString:@"Keyboard"]) {
+                // Only skip UIKit's own private recognizers; ad-SDK recognizers may well have
+                // "SystemGesture" in their class name (e.g. GDT's GDTSystemGestureRecognizer).
+                if ([name hasPrefix:@"_UI"]) {
                     continue;
                 }
                 [gestures addObject:gesture];
@@ -664,6 +665,20 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     if (([lower containsString:@"will"] || [lower containsString:@"did"]) && !clickLike) {
         return -1;
     }
+    // Property getters like originSkipView / skipButtonCenter / closeNodes are not actions.
+    if (!clickLike) {
+        static NSArray<NSString *> *getterSuffixes = nil;
+        static dispatch_once_t getterOnce;
+        dispatch_once(&getterOnce, ^{
+            getterSuffixes = @[ @"view", @"center", @"nodes", @"time", @"frame", @"rect", @"size",
+                                @"color", @"image", @"title", @"state", @"button" ];
+        });
+        for (NSString *suffix in getterSuffixes) {
+            if ([lower hasSuffix:suffix]) {
+                return -1;
+            }
+        }
+    }
     return priority;
 }
 
@@ -738,6 +753,7 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     NSMutableArray<NSArray *> *candidates = [NSMutableArray array];
     NSMutableArray<NSString *> *probe = [NSMutableArray array];
     NSMutableArray<NSString *> *objectNames = [NSMutableArray array];
+    NSMutableArray<NSString *> *dumps = [NSMutableArray array];
     for (id obj in objects) {
         Class objCls = object_getClass(obj);
         BOOL loggedObject = NO;
@@ -755,16 +771,29 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
                     [objectNames addObject:NSStringFromClass(objCls)];
                     loggedObject = YES;
                 }
+                NSString *clsLower = clsName.lowercaseString;
+                BOOL dumpClass = ([clsLower containsString:@"gesture"] ||
+                                  [clsLower containsString:@"slidecontrol"] ||
+                                  [clsLower containsString:@"splashmediator"]);
                 unsigned int count = 0;
                 Method *methods = class_copyMethodList(cls, &count);
                 for (unsigned int i = 0; i < count; i++) {
                     NSString *selName = NSStringFromSelector(method_getName(methods[i]));
                     NSString *lower = selName.lowercaseString;
+                    if (dumpClass && dumps.count < 50) {
+                        NSString *dumpTag = [NSString stringWithFormat:@"%@.%@", clsName, selName];
+                        if (![dumps containsObject:dumpTag]) {
+                            [dumps addObject:dumpTag];
+                        }
+                    }
                     BOOL keywordHit = ([lower containsString:@"skip"] || [lower containsString:@"close"] ||
                                        [lower containsString:@"dismiss"] || [lower containsString:@"hidead"] ||
-                                       [lower containsString:@"removead"] || [lower containsString:@"exitad"]);
+                                       [lower containsString:@"removead"] || [lower containsString:@"exitad"] ||
+                                       [lower containsString:@"forceclose"]);
                     if (keywordHit && probe.count < 30) {
-                        NSString *tag = [NSString stringWithFormat:@"%@.%@", NSStringFromClass(cls), selName];
+                        const char *encoding = method_getTypeEncoding(methods[i]);
+                        NSString *tag = [NSString stringWithFormat:@"%@.%@%@", clsName, selName,
+                                         (encoding && [selName containsString:@":"]) ? [NSString stringWithFormat:@"{%s}", encoding] : @""];
                         if (![probe containsObject:tag]) {
                             [probe addObject:tag];
                         }
@@ -786,6 +815,9 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
             [objectNames componentsJoinedByString:@","],
             (unsigned long)candidates.count,
             [probe componentsJoinedByString:@","]);
+    if (dumps.count > 0) {
+        AACLogI(@"semantic dump: [%@]", [dumps componentsJoinedByString:@","]);
+    }
     if (candidates.count == 0) {
         AACLogD(@"semantic fallback: no zero-arg skip/close selector found on ad-SDK objects (%lu objects)",
                 (unsigned long)objects.count);
@@ -798,7 +830,7 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     BOOL invokedAny = NO;
     NSUInteger attempts = 0;
     for (NSArray *entry in candidates) {
-        if (attempts >= 3) {
+        if (attempts >= 5) {
             break;
         }
         id obj = entry[1];
