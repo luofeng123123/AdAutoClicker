@@ -12,7 +12,9 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-latest
+    # Intel runner is used to avoid the long arm64 macOS runner queue;
+    # the produced dylib still contains both arm64 and arm64e slices.
+    runs-on: macos-15-intel
     steps:
       - name: Checkout
         uses: actions/checkout@v4
