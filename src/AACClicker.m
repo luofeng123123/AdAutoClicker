@@ -23,15 +23,12 @@
         return @"";
     }
     BOOL isControl = [view isKindOfClass:[UIControl class]];
-    if (isControl) {
-        UIControl *control = (UIControl *)view;
-        if (!control.enabled || !control.userInteractionEnabled) {
-            return @"";
-        }
-    } else if (!allowGestureFallback) {
-        return @"";
-    }
+    UIControl *control = isControl ? (UIControl *)view : nil;
 
+    // Real touch first: a synthesized UITouch hit-tests the screen point exactly like a finger, so
+    // it works for labels inside buttons, plain views with tap gestures and even controls whose
+    // `enabled` flag is off but which the ad SDK still handles. Do not reject non-UIControl views
+    // before trying this path.
     NSString *mode = [clickMode lowercaseString] ?: @"";
     BOOL wantsTouchSynth = [mode isEqualToString:@"touchsynth"] || [mode isEqualToString:@"auto"];
     if (wantsTouchSynth && [self isTouchSynthAvailable]) {
@@ -42,11 +39,16 @@
     }
 
     if (isControl) {
-        UIControl *control = (UIControl *)view;
+        if (!control.enabled || !control.userInteractionEnabled) {
+            return @"";
+        }
         // Full down/up sequence is friendlier to SDKs that listen for touch-down tracking than a bare touch-up.
         [control sendActionsForControlEvents:UIControlEventTouchDown];
         [control sendActionsForControlEvents:UIControlEventTouchUpInside];
         return @"control";
+    }
+    if (!allowGestureFallback) {
+        return @"";
     }
     if ([self invokeTapGestureOnView:view]) {
         return @"gesture";
@@ -55,6 +57,27 @@
 }
 
 #pragma mark - TouchSynth (optional external libTouchSynth.dylib)
+
+/// Tells TouchSynth to ignore our floating-ball window during hit-testing, so a skip button that
+/// happens to sit underneath the ball still receives the synthesized tap (instead of opening our menu).
++ (void)excludeOverlayFromSynthesizer:(id)synthesizer {
+    SEL setExcluded = NSSelectorFromString(@"setExcludedView:");
+    if (![synthesizer respondsToSelector:setExcluded]) {
+        return;
+    }
+    UIWindow *overlayWindow = nil;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (window.tag == 0x41414301) { // AACOverlay ball window tag
+            overlayWindow = window;
+            break;
+        }
+    }
+    if (!overlayWindow) {
+        return;
+    }
+    void (*setFunction)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
+    setFunction(synthesizer, setExcluded, overlayWindow);
+}
 
 /// Calls TSTouchSynthesizer.sharedSynthesizer through the ObjC runtime (screen coordinates).
 /// Weakly coupled on purpose: no link-time dependency, never bundled or redistributed with this project.
@@ -80,6 +103,7 @@
     if (!synthesizer) {
         return NO;
     }
+    [self excludeOverlayFromSynthesizer:synthesizer];
     SEL tapSelector = NSSelectorFromString(@"tapAtPoint:");
     SEL timedTapSelector = NSSelectorFromString(@"tapAtPoint:duration:completion:");
     BOOL hasTimedTap = [synthesizer respondsToSelector:timedTapSelector];
@@ -121,11 +145,23 @@
     // Randomized press duration: 0.06s - 0.15s, typical of a human thumb tap.
     NSTimeInterval duration = 0.06 + (NSTimeInterval)arc4random_uniform(91) / 1000.0;
 
+    // TouchSynth runs the gesture asynchronously on the main queue; log the outcome so a blocked
+    // point (nothing under it / gesture cancelled) is visible in the log instead of looking like a click.
+    CGPoint logPoint = screenPoint;
+    void (^completion)(BOOL) = ^(BOOL finished) {
+        if (finished) {
+            AACLogD(@"TouchSynth tap finished at (%.1f, %.1f)", logPoint.x, logPoint.y);
+        } else {
+            AACLogE(@"TouchSynth tap did not finish (cancelled or no hit view) at (%.1f, %.1f)",
+                    logPoint.x, logPoint.y);
+        }
+    };
+
     @try {
         if (hasTimedTap) {
             void (*tapFunction)(id, SEL, CGPoint, NSTimeInterval, id) =
                 (void (*)(id, SEL, CGPoint, NSTimeInterval, id))objc_msgSend;
-            tapFunction(synthesizer, timedTapSelector, screenPoint, duration, nil);
+            tapFunction(synthesizer, timedTapSelector, screenPoint, duration, [completion copy]);
         } else {
             void (*tapFunction)(id, SEL, CGPoint) = (void (*)(id, SEL, CGPoint))objc_msgSend;
             tapFunction(synthesizer, tapSelector, screenPoint);
@@ -134,7 +170,7 @@
         AACLogE(@"TouchSynth tap exception: %@", exception.reason);
         return NO;
     }
-    AACLogI(@"TouchSynth real tap at screen (%.1f, %.1f) duration=%.3fs on %@",
+    AACLogI(@"TouchSynth tap dispatched at screen (%.1f, %.1f) duration=%.3fs on %@",
             screenPoint.x, screenPoint.y, duration, NSStringFromClass([view class]));
     return YES;
 }

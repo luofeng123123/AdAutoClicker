@@ -12,7 +12,8 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 - 评分信号：目标文本（+3）、精确目标（+1）、倒计时文本（+2）、广告 SDK 类名关键词（+3）、高层级独立窗口（+1）、已采集规则（+5，类名 + 父级类名链 + VC 类 + 文本匹配后不要求固定坐标）
 - 满屏乱跑的跳过按钮：候选身份不含坐标与倒计时数字（`跳过 3` / `跳过` 视为同一候选）；按钮被移动、重建或改文字只切换跟踪的最新视图，不重置稳定计时；点击后 0.9s 校验时若同身份候选仍存在则判为失败（避免按钮重建造成“假成功”）
 - 高风险词一票否决（支付/购买/开通/订阅/下载/安装/允许/同意/授权/登录/领取/抽奖及英文对应词）
-- 防误触：默认观察模式；App 在前台才扫描；用户最近 1.5s 有触摸不点击；控件需稳定可见 0.25s；点击冷却 2s；每分钟最多 6 次；仅对滚动容器外的控件打分；点击后 0.9s 校验控件是否消失，连续失败 3 次自动停用该规则
+- 防误触：默认观察模式；App 在前台才扫描；用户最近 1.5s 有触摸不点击；控件需稳定可见 0.25s；点击冷却 2s；每分钟最多 6 次；仅对滚动容器外的控件打分；点击后 0.9s 校验控件是否消失，连续失败达 `autoDisableAfterFailures`（默认 5 次）才自动停用该规则
+- 校验区分“同一层广告没关掉”与“关掉后又弹了下一层”：点击时记录控件所属的 window / ViewController / 顶层容器；校验时旧控件消失且同指纹控件出现在**新的** window / VC / 容器里，判定本次点击成功（连续广告层不再被误计为失败、不会因此停用规则）；若旧控件消失但同指纹控件仍在同一层，才记失败
 - 拟人点击（v0.1.3+）：优先通过外部 `libTouchSynth.dylib` 合成真实 `UITouch`/`UIEvent` 触摸链（`clickMode=auto`，宿主进程里加载了 TouchSynth 就自动启用），并在控件可见区域内随机抖动落点、随机按压时长 60–150ms；稳定后再随机等待 0–350ms 才点，打破“固定毫秒级点击”的机器特征。未加载 TouchSynth 时回退为 `UIControl` 的 down/up 事件，日志会明确标出 `method=control` 并提示安装 TouchSynth
 - 每种数据都在宿主 App 沙盒内：`Documents/AdAutoClicker/{config.json, rules.json, logs/}`
 
@@ -70,7 +71,7 @@ bash scripts/build.sh
 1. 从 TouchSynth 的 Releases 下载 `libTouchSynth.dylib`（官方 Release 提供 arm64 + arm64e 版本，约 240 KB，项目未附 License，请自行评估使用）。
 2. 在 TrollFools 里对同一个目标 App **同时注入** `AdAutoClicker.dylib` 和 `libTouchSynth.dylib`（两个都选上再点注入）。
 3. 强杀重启 App，打开日志目录看当天的 `started` 行：应为 `clickMode=auto touchsynth=YES`，紧接着有 `TouchSynth diagnostics: {...}`。
-4. 自动点击时日志会变成 `CLICK method=touchsynth ...`，并有一行 `TouchSynth real tap at screen (x, y) duration=0.1xxs on ...`，其中落点是控件可见区域内随机偏移的，按压时长 60–150ms 随机。
+4. 自动点击时日志会变成 `CLICK method=touchsynth ...`，并有一行 `TouchSynth tap dispatched at screen (x, y) duration=0.1xxs on ...`：落点在控件可见区域内随机偏移，按压时长 60–150ms 随机；若出现 `TouchSynth tap did not finish`，说明该点没有命中可交互视图（或被遮挡）。
 
 没有注入 `libTouchSynth.dylib` 时一切照旧（`touchsynth=NO`，`method=control`），只是无法绕过这类反自动化检测。若安装了 TouchSynth 但想临时改回旧方式，把 `config.json` 的 `clickMode` 设为 `"control"` 即可。该方法不是万能的：TouchSynth 合成的 `UITouch` 在触摸半径、压力等私有属性上仍可能与真手指不同，且只在宿主进程内生效，不能点击系统级弹窗。
 
@@ -103,6 +104,7 @@ bash scripts/build.sh
 | `clickCooldown` | 2.0 | 两次点击冷却 |
 | `maxPerMinute` | 6 | 每分钟点击上限 |
 | `verifyDelay` | 0.9 | 点击后校验延迟 |
+| `autoDisableAfterFailures` | 5 | 连续校验失败多少次后自动停用该规则；教学重新采集新规则即可恢复（旧规则可在悬浮球“清空本 App 规则”清除） |
 | `observeLogInterval` | 2.0 | 同一候选在观察模式下的日志节流 |
 | `maxDepth` / `maxNodes` | 12 / 2500 | 视图树扫描限制 |
 | `targetTexts` | 跳过、关闭、Skip、Close、×、✕、✖、我知道了、以后再说、Not now、No thanks… | 目标文案；默认不含“确认/确定”以免误触 CTA |
@@ -134,7 +136,7 @@ bash scripts/build.sh
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `touchsynth`）、`TouchSynth diagnostics`、`would-click` / `candidate`、`pending`、`CLICK method=...`、`TouchSynth real tap`、`verify OK`、`verify FAILED`、`rule saved`、`rule disabled after 3 failures`。
+- 常用事件：`started`（含 `clickMode` / `touchsynth`）、`TouchSynth diagnostics`、`would-click` / `candidate`、`pending`、`CLICK method=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify FAILED`、`rule saved`、`rule disabled after N consecutive failures`。
 
 ## 兼容性与限制
 
@@ -156,6 +158,7 @@ bash scripts/build.sh
 | 跳过按钮满屏乱跑不触发 | 确认使用 v0.1.2+；日志里规则命中应带 `位置已变`，或出现 `pending view changed (moving/re-created)`；若按钮没有可识别文本（纯图片/手势），需开启 `enableGestureFallback` 并重新采集 |
 | 点击后 `verify FAILED` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；`verify: same candidate still present after click` 表示按钮被重建/还在，属失败重试；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |
 | 点掉一层广告后又弹一层，日志 `CLICK method=control` 且 `touchsynth=NO` | 广告 SDK 判定为机器点击。按上文“真实触摸点击”同时注入 `libTouchSynth.dylib`，重启后确认 `started` 行为 `touchsynth=YES`，`CLICK` 行为 `method=touchsynth`；若仍被识别，检查 `TouchSynth diagnostics` 是否有 `event` 相关项为 0，并查看 `verify FAILED` 后的 `hint:` 日志 |
+| 提示“规则连续失败已停用”，自动点击不再执行 | 说明该规则校验连续失败达到上限（默认 5 次）。看日志定位：`verify FAILED: control still visible`（旧控件还在）多为点击没生效，检查 `CLICK method=` 是否 `control`、是否应安装 TouchSynth；`verify: same candidate still present after click`（旧控件消失但同指纹仍在同一层）多为漫游按钮重建或只是隐藏而非关闭，删除规则重新采集；若日志是旧版 v0.1.3 的 `verify: same candidate` 且广告是一层接一层弹出，升级 v0.1.4（新逻辑会记为 `NEW layer` 成功）。恢复：悬浮球“清空本 App 规则”后重新采集，或编辑 `rules.json` 把该规则 `fails` 改 0、`enabled` 改 true |
 | 注入 `libTouchSynth.dylib` 后 App 闪退 | 先只注入 `AdAutoClicker.dylib` 确认是否本插件问题；再单独注入 `libTouchSynth.dylib` 观察。TouchSynth 依赖私有 UIKit 细节，iOS 小版本差异或 App 自身保护都可能导致不稳定，可移除它退回 `method=control` |
 | 注入后 App 闪退 | 在 TrollFools 里移除本插件确认恢复；该 App 可能不适合注入，或需要换用解密后的 TrollStore 版本 |
 | App 更新后失效 | 正常现象，重新用 TrollFools 注入 dylib，已有规则保留 |

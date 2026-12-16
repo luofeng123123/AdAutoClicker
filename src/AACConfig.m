@@ -59,6 +59,8 @@
         @"userTouchQuiet": @1.5,
         @"clickCooldown": @2.0,
         @"verifyDelay": @0.9,
+        // Consecutive verify failures before a rule is auto-disabled.
+        @"autoDisableAfterFailures": @5,
         @"maxPerMinute": @6,
         @"maxDepth": @12,
         @"maxNodes": @2500,

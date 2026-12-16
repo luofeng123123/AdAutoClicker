@@ -24,6 +24,47 @@
 }
 @end
 
+#pragma mark - Layer identity helpers (verify: same ad vs. next ad layer)
+
+static UIViewController *AACNearestViewController(UIView *view) {
+    UIResponder *responder = view.nextResponder;
+    NSUInteger guard = 0;
+    while (responder && guard < 64) {
+        if ([responder isKindOfClass:[UIViewController class]]) {
+            return (UIViewController *)responder;
+        }
+        responder = responder.nextResponder;
+        guard++;
+    }
+    return nil;
+}
+
+/// Top-level container that represents the current ad layer for this control: the direct child of
+/// the owning view controller's root view (or of the window). Two matches with the same fingerprint
+/// but different containers/VCs/windows belong to different ad layers.
+static UIView *AACTopLevelContainer(UIView *view) {
+    UIViewController *vc = AACNearestViewController(view);
+    UIView *root = vc.view;
+    if (!root || ![view isDescendantOfView:root]) {
+        root = view.window;
+    }
+    if (!root || view == root) {
+        return root ?: view;
+    }
+    if (view.superview == root) {
+        // Direct child of the layer root: use the root itself so a re-created button inside the
+        // same ad/VC is still recognized as the same layer.
+        return root;
+    }
+    UIView *node = view;
+    NSUInteger guard = 0;
+    while (node.superview && node.superview != root && guard < 64) {
+        node = node.superview;
+        guard++;
+    }
+    return (node.superview == root) ? node : root;
+}
+
 @interface AACManager () <AACOverlayDelegate>
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, copy) NSString *bundleId;
@@ -331,6 +372,11 @@
 
     __weak typeof(self) weakSelf = self;
     __weak UIView *weakView = view;
+    // Snapshot the ad layer this control belongs to, so verify can tell "the same ad is still
+    // open" apart from "the click dismissed this ad and a new ad layer appeared right after".
+    UIWindow *clickedWindow = view.window;
+    UIViewController *clickedVC = AACNearestViewController(view);
+    UIView *clickedContainer = AACTopLevelContainer(view);
     NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         AACManager *strongSelf = weakSelf;
@@ -347,20 +393,45 @@
                 gone = YES;
             }
         }
+        BOOL newLayerDetected = NO;
         if (gone) {
-            // A roaming button may be re-created every second. If a fresh control with the same
-            // identity is still on screen, the ad was NOT dismissed -> count as failure.
+            // A roaming button may be re-created while the SAME ad stays up: if a fresh control
+            // with the same identity is still in the same layer, the ad was NOT dismissed -> failure.
+            // But chained ads (splash ad A closes -> ad B appears with the same skip button) put the
+            // fresh control in a NEW window / VC / container. That means the previous click worked.
             NSArray<AACMatch *> *afterMatches = [strongSelf.scanner scanWithConfig:strongSelf.config];
             for (AACMatch *match in afterMatches) {
-                if (match.score >= clickThreshold && [match.key isEqualToString:clickKey]) {
+                if (match.score < clickThreshold || ![match.key isEqualToString:clickKey]) {
+                    continue;
+                }
+                UIView *freshView = match.view;
+                UIWindow *freshWindow = freshView.window;
+                UIViewController *freshVC = AACNearestViewController(freshView);
+                UIView *freshContainer = AACTopLevelContainer(freshView);
+                BOOL sameWindow = (freshWindow == clickedWindow);
+                BOOL sameVC = (!clickedVC || !freshVC || freshVC == clickedVC);
+                BOOL sameContainer = (freshContainer == clickedContainer) && (clickedContainer.window != nil);
+                if (!sameWindow || !sameVC || !sameContainer) {
+                    gone = YES;
+                    newLayerDetected = YES;
+                    AACLogI(@"verify OK: old layer dismissed; same-key control now in a NEW layer "
+                            @"(window=%@ vc=%@->%@ container=%@->%@) key=%@",
+                            sameWindow ? @"same" : @"changed",
+                            NSStringFromClass([clickedVC class]) ?: @"-",
+                            NSStringFromClass([freshVC class]) ?: @"-",
+                            NSStringFromClass([clickedContainer class]) ?: @"-",
+                            NSStringFromClass([freshContainer class]) ?: @"-",
+                            clickKey);
+                } else {
                     gone = NO;
                     AACLogD(@"verify: same candidate still present after click: %@", clickKey);
-                    break;
                 }
+                break;
             }
         }
         if (gone) {
-            AACLogI(@"verify OK: control gone after click (%@)", clickKey);
+            AACLogI(@"verify OK: control gone after click (%@)%@",
+                    clickKey, newLayerDetected ? @" [next layer already showing]" : @"");
             if (rule) {
                 [strongSelf markRuleSuccess:rule];
             }
@@ -397,10 +468,12 @@
     }
     NSInteger fails = [rule[@"fails"] integerValue] + 1;
     rule[@"fails"] = @(fails);
-    if (fails >= 3 && [rule[@"enabled"] boolValue]) {
+    NSInteger disableAfter = MAX(2, [self.config integerForKey:@"autoDisableAfterFailures"]);
+    if (fails >= disableAfter && [rule[@"enabled"] boolValue]) {
         rule[@"enabled"] = @NO;
-        AACLogE(@"rule disabled after %ld failures: %@", (long)fails, rule[@"name"] ?: @"");
-        [self.overlay showToast:@"规则连续失败，已自动停用"];
+        AACLogE(@"rule disabled after %ld consecutive failures: %@ (re-capture or clear rules to recover)",
+                (long)fails, rule[@"name"] ?: @"");
+        [self.overlay showToast:@"规则连续失败已停用，请清空规则后重新采集"];
     }
     [self.config saveRules];
 }
