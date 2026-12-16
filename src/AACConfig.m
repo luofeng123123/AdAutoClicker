@@ -25,7 +25,7 @@
         instance.configPath = [instance.dataDir stringByAppendingPathComponent:@"config.json"];
         instance.rulesPath = [instance.dataDir stringByAppendingPathComponent:@"rules.json"];
         instance.ruleList = [NSMutableArray array];
-        instance.defaults = [[self class] defaultValues];
+        instance.defaults = [[[self class] defaultValues] mutableCopy];
         instance.values = [instance.defaults mutableCopy];
         [[NSFileManager defaultManager] createDirectoryAtPath:instance.dataDir
                                   withIntermediateDirectories:YES

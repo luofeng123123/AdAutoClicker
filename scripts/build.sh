@@ -24,6 +24,7 @@ COMMON_FLAGS=(
   -Wl,-install_name,@rpath/AdAutoClicker.dylib
   -framework UIKit
   -framework Foundation
+  -framework CoreGraphics
   -framework QuartzCore
 )
 
