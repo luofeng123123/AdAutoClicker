@@ -86,9 +86,18 @@ NSString *AACExtractText(UIView *view) {
         UIButton *button = (UIButton *)view;
         add(button.currentTitle);
         add(button.titleLabel.text);
+        add([button attributedTitleForState:UIControlStateNormal].string);
+        if (@available(iOS 15.0, *)) {
+            // Configuration-based buttons (iOS 15+) keep their title in `configuration`, not in currentTitle.
+            add(button.configuration.title);
+        }
     }
     if ([view isKindOfClass:[UILabel class]]) {
-        add(((UILabel *)view).text);
+        UILabel *label = (UILabel *)view;
+        add(label.text);
+        if (label.text.length == 0) {
+            add(label.attributedText.string);
+        }
     }
     if (view.accessibilityLabel.length > 0) {
         add(view.accessibilityLabel);

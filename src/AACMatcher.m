@@ -69,6 +69,7 @@ static BOOL AACHasCountdown(NSString *normalized) {
     static NSRegularExpression *patternAfter, *patternBefore, *patternWithUnit;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        // Note: text is normalized before this check, so digit runs are already '#'.
         patternAfter = [NSRegularExpression regularExpressionWithPattern:@"(跳过|关闭|skip|close)[^a-z]{0,4}#" options:0 error:nil];
         patternBefore = [NSRegularExpression regularExpressionWithPattern:@"#[^a-z]{0,4}(跳过|关闭|skip|close)" options:0 error:nil];
         patternWithUnit = [NSRegularExpression regularExpressionWithPattern:@"#[a-z]?(跳过|关闭|skip|close)" options:0 error:nil];
@@ -85,7 +86,10 @@ static BOOL AACHasCountdown(NSString *normalized) {
 
 @implementation AACMatcher
 
-+ (AACMatch *)evaluateView:(UIView *)view window:(UIWindow *)window config:(AACConfig *)config {
++ (AACMatch *)evaluateView:(UIView *)view
+                    window:(UIWindow *)window
+                    config:(AACConfig *)config
+                 adContext:(AACAdContext *)adContext {
     if (!view || !window || !config) {
         return nil;
     }
@@ -163,6 +167,20 @@ static BOOL AACHasCountdown(NSString *normalized) {
         }
     }
 
+    CGRect relativeFrame = AACRelativeFrame(view, window);
+    CGRect absoluteFrame = [view convertRect:view.bounds toView:window];
+    CGFloat relCenterX = relativeFrame.origin.x + relativeFrame.size.width * 0.5;
+    CGFloat relCenterY = relativeFrame.origin.y + relativeFrame.size.height * 0.5;
+    // Skip/close zones for image-only buttons: top-right, bottom-right, bottom-left. The top-left
+    // zone is deliberately excluded because it is where app back buttons usually live.
+    BOOL structuralCorner = (relCenterX >= 0.70 && relCenterY <= 0.30)
+                         || (relCenterX >= 0.70 && relCenterY >= 0.70)
+                         || (relCenterX <= 0.30 && relCenterY >= 0.70);
+    CGFloat relArea = relativeFrame.size.width * relativeFrame.size.height;
+    BOOL smallButton = (relArea > 0.0 && relArea <= 0.06);
+    BOOL buttonSized = (absoluteFrame.size.width >= 16.0 && absoluteFrame.size.height >= 16.0);
+    BOOL inAdFocus = (!adContext.focusView || [view isDescendantOfView:adContext.focusView]);
+
     CGFloat score = 0.0;
     NSMutableArray<NSString *> *reasons = [NSMutableArray array];
     if (textHit) {
@@ -185,6 +203,22 @@ static BOOL AACHasCountdown(NSString *normalized) {
         score += 1.0;
         [reasons addObject:@"高层级窗口"];
     }
+    if (adContext.isAdLayer) {
+        score += 3.0;
+        [reasons addObject:@"广告层"];
+    }
+    // Image-only skip/close buttons: no text to match, so rely on the ad layer being recognised
+    // plus a button-sized interactive view sitting in a skip zone near a screen corner.
+    if (adContext.isAdLayer && inAdFocus && [config boolForKey:@"detectImageOnlyButtons"] && !inScrollView && buttonSized) {
+        if (structuralCorner) {
+            score += 1.0;
+            [reasons addObject:@"角落"];
+        }
+        if (smallButton) {
+            score += 1.0;
+            [reasons addObject:@"小按钮"];
+        }
+    }
 
     // Taught rules: class + ancestor chain + VC + text + relative frame.
     NSMutableDictionary *matchedRule = nil;
@@ -192,7 +226,6 @@ static BOOL AACHasCountdown(NSString *normalized) {
     NSString *className = NSStringFromClass([view class]);
     NSString *a11yId = view.accessibilityIdentifier ?: @"";
     NSSet<NSString *> *ancestorSet = [NSSet setWithArray:ancestors];
-    CGRect relativeFrame = AACRelativeFrame(view, window);
 
     for (NSMutableDictionary *rule in [config rules]) {
         if (![rule isKindOfClass:[NSMutableDictionary class]]) {

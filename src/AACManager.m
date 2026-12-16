@@ -75,7 +75,12 @@ static UIView *AACTopLevelContainer(UIView *view) {
 
 @property (nonatomic, assign) NSTimeInterval lastUserTouch;
 @property (nonatomic, assign) NSTimeInterval lastClickTime;
+@property (nonatomic, assign) NSTimeInterval nextClickAllowedTime;
+@property (nonatomic, assign) NSTimeInterval clickChainStart;
+@property (nonatomic, assign) NSInteger clickChainCount;
+@property (nonatomic, assign) NSTimeInterval chainPauseUntil;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *clickTimes;
+@property (nonatomic, assign) NSTimeInterval lastNoCandidateLogTime;
 
 @property (nonatomic, copy) NSString *pendingKey;
 @property (nonatomic, weak) UIView *pendingView;
@@ -161,13 +166,14 @@ static UIView *AACTopLevelContainer(UIView *view) {
     if (clickMode.length == 0) {
         clickMode = @"auto";
     }
-    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ touchsynth=%@ gestureFallback=%@",
+    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ touchsynth=%@ gestureFallback=%@ imageOnlyDetection=%@",
             bundleId, version,
             [self.config boolForKey:@"autoClickEnabled"] ? @"ON" : @"OBSERVE",
             [self.config doubleForKey:@"scoreThreshold"],
             clickMode,
             touchSynthReady ? @"YES" : @"NO",
-            [self.config boolForKey:@"enableGestureFallback"] ? @"YES" : @"NO");
+            [self.config boolForKey:@"enableGestureFallback"] ? @"YES" : @"NO",
+            [self.config boolForKey:@"detectImageOnlyButtons"] ? @"YES" : @"NO");
     [AACClicker logTouchSynthDiagnostics];
 
     if ([self.config boolForKey:@"showLaunchToast"]) {
@@ -283,6 +289,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
         return;
     }
 
+    NSTimeInterval now = CACurrentMediaTime();
     NSArray<AACMatch *> *matches = [self.scanner scanWithConfig:self.config];
     CGFloat threshold = MAX(1.0, [self.config doubleForKey:@"scoreThreshold"]);
     AACMatch *best = nil;
@@ -295,15 +302,24 @@ static UIView *AACTopLevelContainer(UIView *view) {
     [self logCandidate:best];
     if (!best) {
         [self resetPending];
+        NSTimeInterval contextInterval = MAX(1.0, [self.config doubleForKey:@"observeLogInterval"]);
+        if ((now - self.lastNoCandidateLogTime) >= contextInterval && self.scanner.lastAdContexts.count > 0) {
+            self.lastNoCandidateLogTime = now;
+            AACLogD(@"no candidate; windows: %@", [self.scanner.lastAdContexts componentsJoinedByString:@" ; "]);
+        }
         return;
     }
 
-    NSTimeInterval now = CACurrentMediaTime();
+    if (now < self.chainPauseUntil) {
+        // Chained ad layers: several clicks happened in a row, back off briefly to avoid an endless loop.
+        [self resetPending];
+        return;
+    }
     if ((now - self.lastUserTouch) < [self.config doubleForKey:@"userTouchQuiet"]) {
         [self resetPending];
         return;
     }
-    if ((now - self.lastClickTime) < [self.config doubleForKey:@"clickCooldown"]) {
+    if (now < self.nextClickAllowedTime) {
         return;
     }
     [self pruneClickTimes:now];
@@ -367,8 +383,34 @@ static UIView *AACTopLevelContainer(UIView *view) {
     self.lastClickTime = now;
     [self.clickTimes addObject:@(now)];
     [self pruneClickTimes:now];
-    AACLogI(@"CLICK method=%@ score=%.1f rule=%@ cls=%@ text=%@ frame=%@",
-            mechanism, clickScore, rule[@"name"] ?: @"-", clickClass, clickText, NSStringFromCGRect(clickFrame));
+
+    // Human-like spacing: the cooldown is randomized around clickCooldown instead of being constant.
+    NSTimeInterval cooldownBase = MAX(0.3, [self.config doubleForKey:@"clickCooldown"]);
+    NSTimeInterval cooldownJitter = MIN(0.6, MAX(0.0, [self.config doubleForKey:@"clickCooldownJitter"]));
+    double cooldownRoll = (double)arc4random_uniform(2001) / 1000.0; // 0..2
+    double cooldownFactor = (1.0 - cooldownJitter) + cooldownRoll * cooldownJitter;
+    NSTimeInterval nextCooldown = cooldownBase * cooldownFactor;
+    self.nextClickAllowedTime = now + MAX(0.3, nextCooldown);
+
+    // Chained ad layers: every dispatched click counts towards the chain; after maxChainClicks
+    // within a short window we pause for chainPauseSeconds before trying again.
+    if (self.clickChainStart <= 0.0 || (now - self.clickChainStart) > 15.0) {
+        self.clickChainStart = now;
+        self.clickChainCount = 0;
+    }
+    self.clickChainCount++;
+    NSInteger maxChain = MAX(1, [self.config integerForKey:@"maxChainClicks"]);
+    if (self.clickChainCount >= maxChain) {
+        NSTimeInterval pause = MAX(1.0, [self.config doubleForKey:@"chainPauseSeconds"]);
+        self.chainPauseUntil = now + pause;
+        AACLogI(@"chain guard: %ld clicks in a row, pausing %.0fs", (long)self.clickChainCount, pause);
+        self.clickChainCount = 0;
+        self.clickChainStart = 0.0;
+    }
+
+    AACLogI(@"CLICK method=%@ score=%.1f rule=%@ cls=%@ text=%@ frame=%@ nextIn=%.1fs chain=%ld",
+            mechanism, clickScore, rule[@"name"] ?: @"-", clickClass, clickText,
+            NSStringFromCGRect(clickFrame), MAX(0.3, nextCooldown), (long)self.clickChainCount);
 
     __weak typeof(self) weakSelf = self;
     __weak UIView *weakView = view;
@@ -448,7 +490,9 @@ static UIView *AACTopLevelContainer(UIView *view) {
             if (rule) {
                 [strongSelf markRuleFailure:rule];
             }
-            [strongSelf.overlay showToast:@"点击后控件未消失，已记为失败"];
+            // Not a dead end: the rule stays enabled and the next attempt re-detects the ad layer,
+            // picks a fresh random point/duration and retries after the randomized cooldown.
+            [strongSelf.overlay showToast:@"点击后控件未消失，换个位置重试"];
         }
     });
 }
@@ -468,12 +512,11 @@ static UIView *AACTopLevelContainer(UIView *view) {
     }
     NSInteger fails = [rule[@"fails"] integerValue] + 1;
     rule[@"fails"] = @(fails);
-    NSInteger disableAfter = MAX(2, [self.config integerForKey:@"autoDisableAfterFailures"]);
-    if (fails >= disableAfter && [rule[@"enabled"] boolValue]) {
-        rule[@"enabled"] = @NO;
-        AACLogE(@"rule disabled after %ld consecutive failures: %@ (re-capture or clear rules to recover)",
-                (long)fails, rule[@"name"] ?: @"");
-        [self.overlay showToast:@"规则连续失败已停用，请清空规则后重新采集"];
+    NSInteger warnAfter = MAX(1, [self.config integerForKey:@"ruleFailureWarnThreshold"]);
+    if (fails == warnAfter || (fails > warnAfter && fails % warnAfter == 0)) {
+        AACLogE(@"rule %@ failed %ld times in a row; keeping it enabled "
+                @"(retrying with fresh point/timing; automatic ad-layer detection works without rules)",
+                rule[@"name"] ?: @"", (long)fails);
     }
     [self.config saveRules];
 }

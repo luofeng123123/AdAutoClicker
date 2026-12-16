@@ -1,13 +1,16 @@
 #import "AACScanner.h"
 #import "AACMatcher.h"
+#import "AACAdContext.h"
 #import "AACUtil.h"
 
 @interface AACScanner ()
 @property (nonatomic, weak) AACConfig *config;
 @property (nonatomic, weak) UIWindow *currentWindow;
+@property (nonatomic, strong) AACAdContext *currentAdContext;
 @property (nonatomic, strong) NSMutableArray<AACMatch *> *matches;
 @property (nonatomic, assign) NSInteger budget;
 @property (nonatomic, assign) NSInteger maxDepth;
+@property (nonatomic, readwrite, copy) NSArray<NSString *> *lastAdContexts;
 @end
 
 @implementation AACScanner
@@ -17,6 +20,7 @@
     self.matches = [NSMutableArray array];
     self.budget = MAX((NSInteger)200, [config integerForKey:@"maxNodes"]);
     self.maxDepth = MAX((NSInteger)3, [config integerForKey:@"maxDepth"]);
+    NSMutableArray<NSString *> *contextSummaries = [NSMutableArray array];
 
     NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
     UIWindow *keyWindow = [UIApplication sharedApplication].keyWindow;
@@ -56,8 +60,14 @@
             continue;
         }
         self.currentWindow = window;
+        self.currentAdContext = [AACAdLayerDetector analyzeWindow:window config:config];
+        if (self.currentAdContext.summary.length > 0) {
+            [contextSummaries addObject:[NSString stringWithFormat:@"%@{%@}",
+                                         NSStringFromClass([window class]), self.currentAdContext.summary]];
+        }
         [self scanView:window depth:0];
     }
+    self.lastAdContexts = [contextSummaries copy];
 
     [self.matches sortUsingComparator:^NSComparisonResult(AACMatch *a, AACMatch *b) {
         if (a.score > b.score) {
@@ -92,7 +102,10 @@
     }
 
     if (candidate && self.currentWindow) {
-        AACMatch *match = [AACMatcher evaluateView:view window:self.currentWindow config:self.config];
+        AACMatch *match = [AACMatcher evaluateView:view
+                                            window:self.currentWindow
+                                            config:self.config
+                                         adContext:self.currentAdContext];
         if (match) {
             [self.matches addObject:match];
         }

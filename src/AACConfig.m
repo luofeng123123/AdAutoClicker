@@ -46,6 +46,8 @@
         @"showLaunchToast": @YES,
         @"allowSystemApps": @NO,
         @"enableGestureFallback": @NO,
+        // Structural detection of image-only skip buttons inside a recognised ad layer.
+        @"detectImageOnlyButtons": @YES,
         // "auto": use TouchSynth real touches when libTouchSynth.dylib is loaded, else control events.
         // "touchsynth": same as auto. "control": always send UIControl events (legacy, easier to detect).
         @"clickMode": @"auto",
@@ -56,20 +58,27 @@
         @"scanIntervalMs": @250,
         @"stableDuration": @0.25,
         // Extra random 0..N ms wait after the candidate becomes stable, so the tap timing is not constant.
-        @"clickDelayJitterMs": @350,
+        @"clickDelayJitterMs": @1200,
         @"userTouchQuiet": @1.5,
         @"clickCooldown": @2.0,
+        // Each cooldown is multiplied by a random factor in [1-jitter, 1+jitter].
+        @"clickCooldownJitter": @0.4,
         @"verifyDelay": @0.9,
-        // Consecutive verify failures before a rule is auto-disabled.
-        @"autoDisableAfterFailures": @5,
+        // Consecutive verify failures after which a warning is logged. Rules are no longer disabled
+        // automatically: automatic ad-layer detection keeps working without any rule.
+        @"ruleFailureWarnThreshold": @5,
+        // Anti-loop guard for chained ad layers: after N clicks within a short window, pause for a while.
+        @"maxChainClicks": @6,
+        @"chainPauseSeconds": @10.0,
         @"maxPerMinute": @6,
         @"maxDepth": @12,
         @"maxNodes": @2500,
         @"observeLogInterval": @2.0,
 
         @"targetTexts": @[
-            @"跳过", @"关闭", @"Skip", @"Close", @"×", @"✕", @"✖",
-            @"我知道了", @"以后再说", @"Not now", @"No thanks", @"No, thanks"
+            @"跳过", @"关闭", @"Skip", @"Close", @"×", @"✕", @"✖", @"╳",
+            @"跳过广告", @"关闭广告", @"我知道了", @"以后再说",
+            @"Not now", @"No thanks", @"No, thanks"
         ],
         @"riskyWords": @[
             @"支付", @"购买", @"开通", @"订阅", @"续费", @"下载", @"安装", @"允许", @"同意",
