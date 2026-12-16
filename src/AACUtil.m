@@ -1,4 +1,5 @@
 #import "AACUtil.h"
+#import <dispatch/dispatch.h>
 
 NSString *AACDataDirectory(void) {
     NSArray<NSURL *> *urls = [[NSFileManager defaultManager] URLsForDirectory:NSDocumentDirectory inDomains:NSUserDomainMask];
@@ -168,6 +169,26 @@ static BOOL AACIsOwnWindow(UIWindow *window) {
     return [NSStringFromClass([window class]) hasPrefix:@"AAC"];
 }
 
+BOOL AACIsSystemChromeWindow(UIWindow *window) {
+    if (!window) {
+        return NO;
+    }
+    NSString *name = NSStringFromClass([window class]) ?: @"";
+    static NSArray<NSString *> *prefixes = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        prefixes = @[ @"UITextEffects", @"UIRemoteKeyboard", @"UIEditingOverlay",
+                      @"UIInputWindowController", @"UISystemGestureGate", @"UIAutoFill",
+                      @"UIStatusBar", @"UISceneUIWindow", @"UISystemInput" ];
+    });
+    for (NSString *prefix in prefixes) {
+        if ([name hasPrefix:prefix]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 UIWindow *AACFrontmostAppWindow(void) {
     UIApplication *app = [UIApplication sharedApplication];
     UIWindow *keyWindow = app.keyWindow;
@@ -177,6 +198,9 @@ UIWindow *AACFrontmostAppWindow(void) {
             continue;
         }
         if (AACIsOwnWindow(w)) {
+            continue;
+        }
+        if (AACIsSystemChromeWindow(w)) {
             continue;
         }
         [windows addObject:w];

@@ -228,6 +228,9 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
         if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
             continue;
         }
+        if (AACIsSystemChromeWindow(window)) {
+            continue;
+        }
         if (window.windowLevel > kAACTrackedMaxAppLevel) {
             continue;
         }
@@ -577,41 +580,166 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     return YES;
 }
 
+- (NSArray<UIWindow *> *)teachCandidateWindows {
+    NSMutableArray<UIWindow *> *result = [NSMutableArray array];
+    UIWindow *keyWindow = [UIApplication sharedApplication].keyWindow;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (!window || window.hidden || window.alpha < 0.05) {
+            continue;
+        }
+        if (window.bounds.size.width < 1.0 || window.bounds.size.height < 1.0) {
+            continue;
+        }
+        if (window.tag == kAACBallWindowTag || window.tag == kAACTeachWindowTag) {
+            continue;
+        }
+        if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
+            continue;
+        }
+        if (AACIsSystemChromeWindow(window)) {
+            continue;
+        }
+        [result addObject:window];
+    }
+    NSArray<UIWindow *> *snapshot = [result copy];
+    [result sortUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
+        if (a.windowLevel != b.windowLevel) {
+            return a.windowLevel > b.windowLevel ? NSOrderedAscending : NSOrderedDescending;
+        }
+        if ((a == keyWindow) != (b == keyWindow)) {
+            return a == keyWindow ? NSOrderedAscending : NSOrderedDescending;
+        }
+        NSUInteger ia = [snapshot indexOfObject:a];
+        NSUInteger ib = [snapshot indexOfObject:b];
+        if (ia != ib) {
+            return ia > ib ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return NSOrderedSame;
+    }];
+    return result;
+}
+
+/// Finds the best teaching target at a screen point across all visible app windows, topmost first.
+/// Prefers a hit that resolves to a real clickable control; falls back to the first real subview.
+/// Windows whose hitTest returns only the window itself (empty area / system overlay) are skipped.
+- (UIView *)hitTestTeachPoint:(CGPoint)pointInTeachWindow
+                   fromWindow:(UIWindow *)teachWindow
+                   outWindow:(UIWindow **)outWindow {
+    UIView *fallbackHit = nil;
+    UIWindow *fallbackWindow = nil;
+    for (UIWindow *window in [self teachCandidateWindows]) {
+        CGPoint pointInWindow = CGPointZero;
+        @try {
+            pointInWindow = [window convertPoint:pointInTeachWindow fromWindow:teachWindow];
+        } @catch (NSException *exception) {
+            continue;
+        }
+        if (!CGRectContainsPoint(window.bounds, pointInWindow)) {
+            continue;
+        }
+        UIView *hit = [window hitTest:pointInWindow withEvent:nil];
+        if (!hit || hit == window) {
+            continue;
+        }
+        UIView *clickable = AACFindClickableAncestor(hit);
+        if (clickable) {
+            if (outWindow) {
+                *outWindow = window;
+            }
+            return clickable;
+        }
+        if (!fallbackHit) {
+            fallbackHit = hit;
+            fallbackWindow = window;
+        }
+    }
+    if (fallbackHit) {
+        if (outWindow) {
+            *outWindow = fallbackWindow;
+        }
+        return fallbackHit;
+    }
+    return nil;
+}
+
+- (void)restoreAfterFailedCapture {
+    UIWindow *restore = self.previousKeyWindow ?: AACFrontmostAppWindow();
+    if (restore) {
+        [restore makeKeyAndVisible];
+    }
+    [self ensureOnTop];
+}
+
 - (void)teachTapped:(UITapGestureRecognizer *)recognizer {
     if (!self.capturing || !self.teachWindow) {
         return;
     }
     CGPoint pointInTeachWindow = [recognizer locationInView:self.teachWindow];
-    UIWindow *targetWindow = AACFrontmostAppWindow();
     UIWindow *teachWindow = self.teachWindow;
     self.capturing = NO;
     teachWindow.hidden = YES;
 
-    if (!targetWindow) {
-        if (self.previousKeyWindow) {
-            [self.previousKeyWindow makeKeyAndVisible];
-        }
-        [self showToast:@"未找到目标窗口，请重试"];
+    UIWindow *targetWindow = nil;
+    UIView *control = [self hitTestTeachPoint:pointInTeachWindow
+                                   fromWindow:teachWindow
+                                    outWindow:&targetWindow];
+    if (!targetWindow || !control) {
+        AACLogE(@"teach failed: no real subview under tap");
+        [self restoreAfterFailedCapture];
+        [self showToast:@"未命中可点击按钮，请点在跳过/关闭按钮上重试"];
         return;
     }
-
-    CGPoint point = [targetWindow convertPoint:pointInTeachWindow fromWindow:teachWindow];
-    [targetWindow makeKeyAndVisible];
+    if (self.previousKeyWindow && self.previousKeyWindow != targetWindow) {
+        [self.previousKeyWindow makeKeyAndVisible];
+    }
     [self ensureOnTop];
 
-    UIView *hitView = [targetWindow hitTest:point withEvent:nil];
-    if (!hitView) {
-        [self showToast:@"未命中控件，请重试"];
+    // hitTestTeachPoint already resolved the nearest UIControl / gesture view when there was one.
+    // A plain view with no gesture recognizers is accepted only if it looks like a real button:
+    // text-bearing or button-sized (some ads use image-only views with raw touchesBegan:).
+    if (![control isKindOfClass:[UIControl class]] && control.gestureRecognizers.count == 0) {
+        UIView *rootView = targetWindow.rootViewController.view;
+        CGRect hitFrame = [control convertRect:control.bounds toView:targetWindow];
+        CGFloat windowArea = targetWindow.bounds.size.width * targetWindow.bounds.size.height;
+        CGFloat hitArea = hitFrame.size.width * hitFrame.size.height;
+        BOOL isRoot = (control == targetWindow || control == rootView);
+        BOOL hasText = AACExtractText(control).length > 0;
+        BOOL smallEnough = (windowArea > 0.0 && hitArea > 0.0 && (hitArea / windowArea) <= 0.12);
+        if (isRoot || !(hasText || smallEnough)) {
+            AACLogE(@"teach rejected: hit=%@ text=%@ frame=%@ (not a clickable target)",
+                    NSStringFromClass([control class]), AACExtractText(control), NSStringFromCGRect(hitFrame));
+            [self restoreAfterFailedCapture];
+            [self showToast:@"这里不是按钮，请点在跳过/关闭按钮上重试"];
+            return;
+        }
+    }
+    if ([control isKindOfClass:[UIWindow class]]) {
+        [self restoreAfterFailedCapture];
+        [self showToast:@"未命中可点击按钮，请重试"];
         return;
     }
-    UIView *control = AACFindClickableAncestor(hitView) ?: hitView;
+
     NSMutableDictionary *rule = [self buildRuleForView:control window:targetWindow];
-    AACLogI(@"teach captured: class=%@ text=%@ ancestors=%@ frame=%@",
-            rule[@"controlClass"], rule[@"rawText"], rule[@"ancestors"], rule[@"relFrame"]);
+    if (!rule) {
+        [self restoreAfterFailedCapture];
+        [self showToast:@"这个控件不能作为点击目标，请重试"];
+        return;
+    }
+    AACLogI(@"teach captured: class=%@ text=%@ ancestors=%@ frame=%@ window=%@",
+            rule[@"controlClass"], rule[@"rawText"], rule[@"ancestors"], rule[@"relFrame"],
+            NSStringFromClass([targetWindow class]));
     [self confirmRule:rule];
 }
 
 - (NSMutableDictionary *)buildRuleForView:(UIView *)view window:(UIWindow *)window {
+    if (!view || !window || [view isKindOfClass:[UIWindow class]]) {
+        return nil;
+    }
+    NSString *controlClass = NSStringFromClass([view class]) ?: @"";
+    Class controlCls = NSClassFromString(controlClass);
+    if (controlClass.length == 0 || (controlCls && [controlCls isSubclassOfClass:[UIWindow class]])) {
+        return nil;
+    }
     NSString *rawText = AACExtractText(view);
     NSString *normText = AACNormalizeText(rawText);
     NSString *name = rawText.length > 0 ? rawText : NSStringFromClass([view class]);

@@ -52,6 +52,9 @@
         if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
             continue;
         }
+        if (AACIsSystemChromeWindow(window)) {
+            continue;
+        }
         self.currentWindow = window;
         [self scanView:window depth:0];
     }

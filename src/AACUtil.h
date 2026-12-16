@@ -28,6 +28,10 @@ BOOL AACViewIsVisible(UIView *view);
 /// Frontmost visible window that does not belong to this tweak.
 UIWindow *AACFrontmostAppWindow(void);
 
+/// YES for system chrome windows (text-effects, keyboard, status bar...) that must never be
+/// treated as an ad window or used as a teaching target.
+BOOL AACIsSystemChromeWindow(UIWindow *window);
+
 /// Walk up from a hit-tested view to the nearest clickable control/gesture view.
 UIView *AACFindClickableAncestor(UIView *view);
 

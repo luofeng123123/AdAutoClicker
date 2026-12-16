@@ -4,6 +4,7 @@
 
 @interface AACConfig ()
 + (NSDictionary *)defaultValues;
+- (BOOL)isValidRule:(NSDictionary *)rule;
 @property (nonatomic, copy) NSString *bundleId;
 @property (nonatomic, copy) NSString *dataDir;
 @property (nonatomic, copy) NSString *configPath;
@@ -135,7 +136,25 @@
     }
 }
 
+- (BOOL)isValidRule:(NSDictionary *)rule {
+    if (![rule isKindOfClass:[NSDictionary class]]) {
+        return NO;
+    }
+    NSString *controlClass = rule[@"controlClass"];
+    if (![controlClass isKindOfClass:[NSString class]] || controlClass.length == 0) {
+        return NO;
+    }
+    // A whole UIWindow / UIWindow subclass can never be a click target: older teach capture could
+    // save one when hit-testing landed on a system window (e.g. UITextEffectsWindow) or empty area.
+    Class cls = NSClassFromString(controlClass);
+    if (cls && [cls isSubclassOfClass:[UIWindow class]]) {
+        return NO;
+    }
+    return YES;
+}
+
 - (void)reloadRules {
+    NSInteger dropped = 0;
     @synchronized (self) {
         [self.ruleList removeAllObjects];
         NSData *data = [NSData dataWithContentsOfFile:self.rulesPath];
@@ -143,12 +162,23 @@
             id object = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
             if ([object isKindOfClass:[NSArray class]]) {
                 for (id item in (NSArray *)object) {
-                    if ([item isKindOfClass:[NSDictionary class]]) {
-                        [self.ruleList addObject:[(NSDictionary *)item mutableCopy]];
+                    if (![item isKindOfClass:[NSDictionary class]]) {
+                        continue;
+                    }
+                    NSMutableDictionary *rule = [(NSDictionary *)item mutableCopy];
+                    if ([self isValidRule:rule]) {
+                        [self.ruleList addObject:rule];
+                    } else {
+                        dropped++;
                     }
                 }
             }
         }
+    }
+    if (dropped > 0) {
+        AACLogE(@"dropped %ld invalid rule(s) (whole-window target saved by an older teach capture)",
+                (long)dropped);
+        [self saveRules];
     }
 }
 
@@ -221,6 +251,10 @@
 
 - (void)addRule:(NSMutableDictionary *)rule {
     if (!rule) {
+        return;
+    }
+    if (![self isValidRule:rule]) {
+        AACLogE(@"refusing to save invalid rule: %@", rule[@"controlClass"] ?: @"(nil)");
         return;
     }
     @synchronized (self) {

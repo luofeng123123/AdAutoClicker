@@ -8,7 +8,8 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 
 - 悬浮球菜单：采集目标按钮（教学）、开关自动点击、查看日志、分享配置/规则/日志、清空本 App 规则
 - 悬浮球/教学窗口层级：基础为 `UIWindowLevelAlert + 1000`，并在每次扫描、窗口变为可见时取当前最高 App 窗口（排除系统键盘/文本窗口）再 +100，自动盖住穿山甲/优量汇等用独立 `UIWindow` 展示的开屏广告；教学窗口始终比悬浮球再高 100
-- 扫描所有可见 App 窗口（排除插件自己的悬浮球/教学窗口），按评分挑选广告里的关闭/跳过控件
+- 扫描所有可见 App 窗口（排除插件自己的悬浮球/教学窗口，以及 `UITextEffectsWindow`、键盘等系统窗口），按评分挑选广告里的关闭/跳过控件
+- 教学采集（v0.1.5+）：在点击位置对所有 App 窗口自上而下做 hitTest，跳过系统窗口（旧版会误把 `UITextEffectsWindow` 当目标，采出整屏 `UIWindow` 的废规则）；拒绝把 `UIWindow`/窗口根视图/整屏空白当成按钮，点偏时提示“这里不是按钮，请点在跳过/关闭按钮上重试”；加载 `rules.json` 时自动丢弃 `controlClass` 为 `UIWindow` 的旧废规则并记日志
 - 评分信号：目标文本（+3）、精确目标（+1）、倒计时文本（+2）、广告 SDK 类名关键词（+3）、高层级独立窗口（+1）、已采集规则（+5，类名 + 父级类名链 + VC 类 + 文本匹配后不要求固定坐标）
 - 满屏乱跑的跳过按钮：候选身份不含坐标与倒计时数字（`跳过 3` / `跳过` 视为同一候选）；按钮被移动、重建或改文字只切换跟踪的最新视图，不重置稳定计时；点击后 0.9s 校验时若同身份候选仍存在则判为失败（避免按钮重建造成“假成功”）
 - 高风险词一票否决（支付/购买/开通/订阅/下载/安装/允许/同意/授权/登录/领取/抽奖及英文对应词）
@@ -158,7 +159,7 @@ bash scripts/build.sh
 | 跳过按钮满屏乱跑不触发 | 确认使用 v0.1.2+；日志里规则命中应带 `位置已变`，或出现 `pending view changed (moving/re-created)`；若按钮没有可识别文本（纯图片/手势），需开启 `enableGestureFallback` 并重新采集 |
 | 点击后 `verify FAILED` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；`verify: same candidate still present after click` 表示按钮被重建/还在，属失败重试；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |
 | 点掉一层广告后又弹一层，日志 `CLICK method=control` 且 `touchsynth=NO` | 广告 SDK 判定为机器点击。按上文“真实触摸点击”同时注入 `libTouchSynth.dylib`，重启后确认 `started` 行为 `touchsynth=YES`，`CLICK` 行为 `method=touchsynth`；若仍被识别，检查 `TouchSynth diagnostics` 是否有 `event` 相关项为 0，并查看 `verify FAILED` 后的 `hint:` 日志 |
-| 提示“规则连续失败已停用”，自动点击不再执行 | 说明该规则校验连续失败达到上限（默认 5 次）。看日志定位：`verify FAILED: control still visible`（旧控件还在）多为点击没生效，检查 `CLICK method=` 是否 `control`、是否应安装 TouchSynth；`verify: same candidate still present after click`（旧控件消失但同指纹仍在同一层）多为漫游按钮重建或只是隐藏而非关闭，删除规则重新采集；若日志是旧版 v0.1.3 的 `verify: same candidate` 且广告是一层接一层弹出，升级 v0.1.4（新逻辑会记为 `NEW layer` 成功）。恢复：悬浮球“清空本 App 规则”后重新采集，或编辑 `rules.json` 把该规则 `fails` 改 0、`enabled` 改 true |
+| 提示“规则连续失败已停用”，自动点击不再执行 | 说明该规则校验连续失败达到上限（默认 5 次）。先看 `rules.json`：若只剩 `controlClass` 为 `UIWindow`、`rawText` 为空、`relFrame` 为 `[0,0,1,1]` 的规则，那是旧版教学采偏的废规则（点到了空窗口），升级 v0.1.5 会启动时自动丢弃，重新采集一次关闭/跳过按钮即可。其他情况看日志定位：`verify FAILED: control still visible`（旧控件还在）多为点击没生效，检查 `CLICK method=` 是否 `control`、是否应安装 TouchSynth；`verify: same candidate still present after click`（旧控件消失但同指纹仍在同一层）多为漫游按钮重建或只是隐藏而非关闭，删除规则重新采集；若日志是旧版 v0.1.3 的 `verify: same candidate` 且广告是一层接一层弹出，升级 v0.1.4+（新逻辑会记为 `NEW layer` 成功）。恢复：悬浮球“清空本 App 规则”后重新采集，或编辑 `rules.json` 把该规则 `fails` 改 0、`enabled` 改 true |
 | 注入 `libTouchSynth.dylib` 后 App 闪退 | 先只注入 `AdAutoClicker.dylib` 确认是否本插件问题；再单独注入 `libTouchSynth.dylib` 观察。TouchSynth 依赖私有 UIKit 细节，iOS 小版本差异或 App 自身保护都可能导致不稳定，可移除它退回 `method=control` |
 | 注入后 App 闪退 | 在 TrollFools 里移除本插件确认恢复；该 App 可能不适合注入，或需要换用解密后的 TrollStore 版本 |
 | App 更新后失效 | 正常现象，重新用 TrollFools 注入 dylib，已有规则保留 |
