@@ -513,8 +513,9 @@ static UIView *AACTopLevelContainer(UIView *view) {
     UIWindow *clickedWindow = view.window;
     UIViewController *clickedVC = AACNearestViewController(view);
     UIView *clickedContainer = AACTopLevelContainer(view);
-    // Check early (0.4s) for fast dismissals, then again at verifyDelay for SDKs that animate out.
-    NSTimeInterval firstVerifyDelay = 0.4;
+    // Step 0 gets a two-stage verify (0.4s, then verifyDelay); escalated steps use a single quick
+    // check (0.5s) so all strategies fit inside a ~5s splash ad.
+    NSTimeInterval firstVerifyDelay = (step == AACClickStrategyTouchSynth) ? 0.4 : 0.5;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(firstVerifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         AACManager *strongSelf = weakSelf;
         if (!strongSelf) {
@@ -541,7 +542,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
         self.strategyStep = AACClickStrategyTouchSynth;
     }
     NSInteger nextStep = (step >= AACClickStrategySemantic) ? AACClickStrategyTouchSynth : step + 1;
-    if (nextStep >= AACClickStrategySemantic && ![self.config boolForKey:@"enableSemanticFallback"]) {
+    if (nextStep == AACClickStrategySemantic && ![self.config boolForKey:@"enableSemanticFallback"]) {
         nextStep = AACClickStrategyTouchSynth;
     }
     self.strategyStep = nextStep;
@@ -629,9 +630,10 @@ static UIView *AACTopLevelContainer(UIView *view) {
         return;
     }
 
-    // Still visible: take a second look at verifyDelay before declaring failure.
+    // Still visible: step 0 gets a second look at verifyDelay before declaring failure. Escalated
+    // steps fail fast so the next strategy can run before the splash ad auto-closes.
     NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
-    if (round == 0 && verifyDelay > firstVerifyDelay + 0.05) {
+    if (round == 0 && step == AACClickStrategyTouchSynth && verifyDelay > firstVerifyDelay + 0.05) {
         AACLogD(@"verify: still visible %.1fs after click, re-checking at %.1fs",
                 firstVerifyDelay, verifyDelay);
         __weak typeof(self) weakSelf = self;

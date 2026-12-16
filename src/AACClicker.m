@@ -3,6 +3,7 @@
 #import "AACUtil.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <string.h>
 
 @implementation AACClicker
 
@@ -82,6 +83,12 @@
     }
     if (step == AACClickStrategyResponseChain) {
         return [self invokeResponseChainAtView:view];
+    }
+    if (step == AACClickStrategyGestureFeed) {
+        return [self feedSyntheticTouchToGesturesAtView:view];
+    }
+    if (step == AACClickStrategyDirectTouch) {
+        return [self deliverDirectTouchAtView:view];
     }
     return [self invokeSemanticCloseFromView:view];
 }
@@ -192,7 +199,411 @@
     return @"";
 }
 
-#pragma mark - Strategy 3: semantic skip/close on ad-SDK objects
+#pragma mark - Strategy 3/4: own synthesized touch (gesture feed + direct delivery)
+
+static BOOL AACSetTouchObject(UITouch *touch, NSString *kvcKey, const char *ivarName, id value) {
+    if (!touch || !value) {
+        return NO;
+    }
+    @try {
+        [touch setValue:value forKey:kvcKey];
+        return YES;
+    } @catch (__unused NSException *exception) {
+    }
+    Ivar ivar = class_getInstanceVariable([UITouch class], ivarName);
+    if (ivar) {
+        const char *type = ivar_getTypeEncoding(ivar);
+        if (type && type[0] == '@') {
+            object_setIvar(touch, ivar, value);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL AACSetTouchPoint(UITouch *touch, NSString *kvcKey, const char *ivarName, CGPoint point) {
+    if (!touch) {
+        return NO;
+    }
+    @try {
+        [touch setValue:[NSValue valueWithCGPoint:point] forKey:kvcKey];
+        return YES;
+    } @catch (__unused NSException *exception) {
+    }
+    Ivar ivar = class_getInstanceVariable([UITouch class], ivarName);
+    if (ivar) {
+        const char *type = ivar_getTypeEncoding(ivar);
+        if (type && strcmp(type, @encode(CGPoint)) == 0) {
+            *((CGPoint *)((char *)(__bridge void *)touch + ivar_getOffset(ivar))) = point;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL AACSetTouchDouble(UITouch *touch, NSString *kvcKey, const char *ivarName, double value) {
+    if (!touch) {
+        return NO;
+    }
+    @try {
+        [touch setValue:@(value) forKey:kvcKey];
+        return YES;
+    } @catch (__unused NSException *exception) {
+    }
+    Ivar ivar = class_getInstanceVariable([UITouch class], ivarName);
+    if (!ivar) {
+        return NO;
+    }
+    const char *type = ivar_getTypeEncoding(ivar);
+    if (!type) {
+        return NO;
+    }
+    char *base = (char *)(__bridge void *)touch + ivar_getOffset(ivar);
+    if (type[0] == 'd') {
+        *((double *)base) = value;
+        return YES;
+    }
+    if (type[0] == 'f') {
+        *((float *)base) = (float)value;
+        return YES;
+    }
+    return NO;
+}
+
+static BOOL AACSetTouchInteger(UITouch *touch, NSString *kvcKey, const char *ivarName, NSInteger value) {
+    if (!touch) {
+        return NO;
+    }
+    @try {
+        [touch setValue:@(value) forKey:kvcKey];
+        return YES;
+    } @catch (__unused NSException *exception) {
+    }
+    Ivar ivar = class_getInstanceVariable([UITouch class], ivarName);
+    if (!ivar) {
+        return NO;
+    }
+    const char *type = ivar_getTypeEncoding(ivar);
+    if (!type) {
+        return NO;
+    }
+    char *base = (char *)(__bridge void *)touch + ivar_getOffset(ivar);
+    switch (type[0]) {
+        case 'i':
+        case 'I':
+            *((int32_t *)base) = (int32_t)value;
+            return YES;
+        case 'q':
+        case 'Q':
+            *((int64_t *)base) = (int64_t)value;
+            return YES;
+        case 's':
+        case 'S':
+            *((int16_t *)base) = (int16_t)value;
+            return YES;
+        case 'c':
+        case 'C':
+            *((int8_t *)base) = (int8_t)value;
+            return YES;
+        default:
+            return NO;
+    }
+}
+
+/// Builds a UITouch like TouchSynth does, but fails soft: each field is set through KVC when a
+/// setter exists and through the runtime ivar otherwise, so one missing ivar does not abort the tap.
+static UITouch *AACCreateTouch(UIWindow *window, UIView *view, CGPoint windowPoint) {
+    if (!window) {
+        return nil;
+    }
+    UITouch *touch = [[UITouch alloc] init];
+    if (!touch) {
+        return nil;
+    }
+    BOOL windowSet = AACSetTouchObject(touch, @"window", "_window", window);
+    BOOL viewSet = AACSetTouchObject(touch, @"view", "_view", view);
+    if (!viewSet && view) {
+        // Some iOS builds keep the hit view in a differently named ivar.
+        unsigned int count = 0;
+        Ivar *ivars = class_copyIvarList([UITouch class], &count);
+        for (unsigned int i = 0; i < count; i++) {
+            const char *name = ivar_getName(ivars[i]);
+            if (!name) {
+                continue;
+            }
+            if (strstr(name, "view") || strstr(name, "responder")) {
+                const char *type = ivar_getTypeEncoding(ivars[i]);
+                if (type && type[0] == '@') {
+                    object_setIvar(touch, ivars[i], view);
+                    viewSet = YES;
+                    AACLogD(@"own touch: view stored via ivar %s", name);
+                    break;
+                }
+            }
+        }
+        if (ivars) {
+            free(ivars);
+        }
+    }
+    BOOL locationSet = AACSetTouchPoint(touch, @"locationInWindow", "_locationInWindow", windowPoint);
+    AACSetTouchPoint(touch, @"previousLocationInWindow", "_previousLocationInWindow", windowPoint);
+    AACSetTouchInteger(touch, @"phase", "_phase", (NSInteger)UITouchPhaseBegan);
+    AACSetTouchInteger(touch, @"tapCount", "_tapCount", 1);
+    AACSetTouchInteger(touch, @"touchIdentifier", "_touchIdentifier",
+                       1 + (NSInteger)arc4random_uniform(100000));
+    AACSetTouchDouble(touch, @"timestamp", "_timestamp", CACurrentMediaTime());
+    AACLogD(@"own touch: window=%d view=%d location=%d",
+            windowSet ? 1 : 0, viewSet ? 1 : 0, locationSet ? 1 : 0);
+    return touch;
+}
+
+static id AACCreateTouchesEvent(NSSet *touches) {
+    Class eventClass = NSClassFromString(@"UITouchesEvent");
+    if (!eventClass) {
+        return nil;
+    }
+    id event = [[eventClass alloc] init];
+    SEL initSelector = NSSelectorFromString(@"_initWithEvent:touches:");
+    if ([event respondsToSelector:initSelector]) {
+        @try {
+            id initialized = ((id (*)(id, SEL, id, id))objc_msgSend)(event, initSelector, nil, touches);
+            if (initialized) {
+                return initialized;
+            }
+            return event;
+        } @catch (__unused NSException *exception) {
+        }
+    }
+    @try {
+        [event setValue:touches forKey:@"touches"];
+    } @catch (__unused NSException *exception) {
+    }
+    return event;
+}
+
+static NSArray<NSString *> *AACGestureTargetDescriptions(UIGestureRecognizer *recognizer) {
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    id targets = nil;
+    @try {
+        targets = [recognizer valueForKey:@"_targets"];
+    } @catch (__unused NSException *exception) {
+        targets = nil;
+    }
+    NSArray *targetList = nil;
+    if ([targets isKindOfClass:[NSArray class]]) {
+        targetList = (NSArray *)targets;
+    } else if ([targets isKindOfClass:[NSSet class]]) {
+        targetList = [(NSSet *)targets allObjects];
+    }
+    if (targetList.count == 0) {
+        return out;
+    }
+    for (id entry in targetList) {
+        id target = nil;
+        id action = nil;
+        @try {
+            target = [entry valueForKey:@"_target"];
+            if (!target) {
+                target = [entry valueForKey:@"target"];
+            }
+            action = [entry valueForKey:@"_action"];
+            if (!action) {
+                action = [entry valueForKey:@"action"];
+            }
+        } @catch (__unused NSException *exception) {
+            continue;
+        }
+        NSString *selectorName = @"?";
+        if ([action isKindOfClass:[NSString class]]) {
+            selectorName = (NSString *)action;
+        } else if ([action isKindOfClass:[NSValue class]]) {
+            SEL selector = (SEL)[(NSValue *)action pointerValue];
+            if (selector) {
+                selectorName = NSStringFromSelector(selector);
+            }
+        }
+        [out addObject:[NSString stringWithFormat:@"%@.%@",
+                        target ? NSStringFromClass([target class]) : @"nil", selectorName]];
+    }
+    return out;
+}
+
+static void AACCollectChainGestures(UIView *start,
+                                    NSMutableArray<UIGestureRecognizer *> *gestures,
+                                    NSMutableArray<UIView *> *owners) {
+    UIView *cursor = start;
+    NSInteger steps = 0;
+    while (cursor && steps < 16) {
+        if (![cursor isKindOfClass:[UIWindow class]] && cursor.userInteractionEnabled) {
+            for (UIGestureRecognizer *gesture in cursor.gestureRecognizers) {
+                if (gesture.view != cursor) {
+                    continue;
+                }
+                NSString *name = NSStringFromClass([gesture class]) ?: @"";
+                if ([name hasPrefix:@"_UI"] || [name containsString:@"SystemGesture"] ||
+                    [name containsString:@"Edge"] || [name containsString:@"Keyboard"]) {
+                    continue;
+                }
+                [gestures addObject:gesture];
+                [owners addObject:cursor];
+            }
+        }
+        cursor = cursor.superview;
+        steps++;
+    }
+}
+
+/// Feeds a synthesized touch into the non-system gesture recognizers on the hit view's ancestor
+/// chain, letting each recognizer run its own state machine so location-based handlers (e.g. a
+/// root-view tap that distinguishes the skip rect from the ad body) receive a real location.
++ (NSString *)feedSyntheticTouchToGesturesAtView:(UIView *)view {
+    UIWindow *window = view.window;
+    if (!window || ![NSThread isMainThread]) {
+        return @"";
+    }
+    CGPoint centerInWindow = [view convertPoint:CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds))
+                                         toView:window];
+    UIView *hit = CGRectContainsPoint(window.bounds, centerInWindow)
+                      ? [window hitTest:centerInWindow withEvent:nil]
+                      : nil;
+    UIView *hitView = hit ?: view;
+
+    NSMutableArray<UIGestureRecognizer *> *gestures = [NSMutableArray array];
+    NSMutableArray<UIView *> *owners = [NSMutableArray array];
+    AACCollectChainGestures(hitView, gestures, owners);
+    if (gestures.count == 0) {
+        AACLogD(@"gesture feed: no non-system recognizer on chain from %@",
+                NSStringFromClass([hitView class]));
+        return @"";
+    }
+    NSMutableArray<NSString *> *details = [NSMutableArray array];
+    for (NSUInteger i = 0; i < gestures.count; i++) {
+        UIGestureRecognizer *gesture = gestures[i];
+        [details addObject:[NSString stringWithFormat:@"%@@%@(enabled=%d,state=%ld,targets=%@)",
+                            NSStringFromClass([gesture class]),
+                            NSStringFromClass([owners[i] class]),
+                            gesture.enabled ? 1 : 0,
+                            (long)gesture.state,
+                            [AACGestureTargetDescriptions(gesture) componentsJoinedByString:@","]]];
+    }
+    AACLogI(@"gesture feed: hit=%@ recognizers=%@",
+            NSStringFromClass([hitView class]), [details componentsJoinedByString:@" | "]);
+
+    UITouch *touch = AACCreateTouch(window, hitView, centerInWindow);
+    if (!touch) {
+        return @"";
+    }
+    id event = AACCreateTouchesEvent([NSSet setWithObject:touch]);
+    if (!event) {
+        AACLogE(@"gesture feed: could not create UITouchesEvent");
+        return @"";
+    }
+
+    SEL beganSelector = NSSelectorFromString(@"touchesBegan:withEvent:");
+    SEL endedSelector = NSSelectorFromString(@"touchesEnded:withEvent:");
+    BOOL fedAny = NO;
+    for (UIGestureRecognizer *gesture in gestures) {
+        BOOL wasEnabled = gesture.enabled;
+        if (![gesture respondsToSelector:beganSelector] || ![gesture respondsToSelector:endedSelector]) {
+            AACLogD(@"gesture feed: %@ has no touchesBegan:/touchesEnded:, invoking targets directly",
+                    NSStringFromClass([gesture class]));
+            if ([self invokeGestureRecognizerTargets:gesture]) {
+                fedAny = YES;
+            }
+            continue;
+        }
+        if (!wasEnabled) {
+            // Some SDKs keep the skip recognizer disabled until the countdown ends; enable it for
+            // the feed and leave it enabled so deferred recognition still fires.
+            gesture.enabled = YES;
+        }
+        BOOL fed = NO;
+        AACSetTouchInteger(touch, @"phase", "_phase", (NSInteger)UITouchPhaseBegan);
+        AACSetTouchPoint(touch, @"locationInWindow", "_locationInWindow", centerInWindow);
+        AACSetTouchDouble(touch, @"timestamp", "_timestamp", CACurrentMediaTime());
+        @try {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(gesture, beganSelector,
+                                                      [NSSet setWithObject:touch], (UIEvent *)event);
+            AACSetTouchInteger(touch, @"phase", "_phase", (NSInteger)UITouchPhaseEnded);
+            AACSetTouchPoint(touch, @"previousLocationInWindow", "_previousLocationInWindow", centerInWindow);
+            AACSetTouchDouble(touch, @"timestamp", "_timestamp", CACurrentMediaTime() + 0.09);
+            ((void (*)(id, SEL, id, id))objc_msgSend)(gesture, endedSelector,
+                                                      [NSSet setWithObject:touch], (UIEvent *)event);
+            fed = YES;
+        } @catch (NSException *exception) {
+            AACLogE(@"gesture feed: %@ threw %@", NSStringFromClass([gesture class]), exception.reason);
+        }
+        if (fed) {
+            fedAny = YES;
+            AACLogI(@"gesture feed: fed %@ on %@ enabled=%d state->%ld",
+                    NSStringFromClass([gesture class]),
+                    NSStringFromClass([gesture.view class]),
+                    wasEnabled ? 1 : 0, (long)gesture.state);
+            if (gesture.state == UIGestureRecognizerStatePossible) {
+                // The fake touch did not move the recognizer; fire its actions as a fallback.
+                if ([self invokeGestureRecognizerTargets:gesture]) {
+                    AACLogD(@"gesture feed: targets invoked directly for %@",
+                            NSStringFromClass([gesture class]));
+                }
+            }
+        }
+    }
+    return fedAny ? @"gesture-feed" : @"";
+}
+
+/// Synthesizes a touch and calls touchesBegan:/touchesEnded: on the hit view, exactly like UIKit
+/// would deliver a finger tap to that view (default UIResponder forwarding carries it up to any
+/// ancestor that overrides the touch methods).
++ (NSString *)deliverDirectTouchAtView:(UIView *)view {
+    UIWindow *window = view.window;
+    if (!window || ![NSThread isMainThread]) {
+        return @"";
+    }
+    CGPoint centerInWindow = [view convertPoint:CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds))
+                                         toView:window];
+    UIView *hit = CGRectContainsPoint(window.bounds, centerInWindow)
+                      ? [window hitTest:centerInWindow withEvent:nil]
+                      : nil;
+    UIView *target = hit ?: view;
+    UITouch *touch = AACCreateTouch(window, target, centerInWindow);
+    if (!touch) {
+        return @"";
+    }
+    id event = AACCreateTouchesEvent([NSSet setWithObject:touch]);
+    if (!event) {
+        AACLogE(@"direct touch: could not create UITouchesEvent");
+        return @"";
+    }
+    BOOL began = NO;
+    BOOL ended = NO;
+    @try {
+        if ([target respondsToSelector:@selector(touchesBegan:withEvent:)]) {
+            [target touchesBegan:[NSSet setWithObject:touch] withEvent:(UIEvent *)event];
+            began = YES;
+        }
+    } @catch (NSException *exception) {
+        AACLogE(@"direct touch: touchesBegan on %@ threw %@",
+                NSStringFromClass([target class]), exception.reason);
+    }
+    AACSetTouchInteger(touch, @"phase", "_phase", (NSInteger)UITouchPhaseEnded);
+    AACSetTouchPoint(touch, @"previousLocationInWindow", "_previousLocationInWindow", centerInWindow);
+    AACSetTouchDouble(touch, @"timestamp", "_timestamp", CACurrentMediaTime() + 0.09);
+    @try {
+        if ([target respondsToSelector:@selector(touchesEnded:withEvent:)]) {
+            [target touchesEnded:[NSSet setWithObject:touch] withEvent:(UIEvent *)event];
+            ended = YES;
+        }
+    } @catch (NSException *exception) {
+        AACLogE(@"direct touch: touchesEnded on %@ threw %@",
+                NSStringFromClass([target class]), exception.reason);
+    }
+    AACLogI(@"direct touch: target=%@(hit=%@) point=(%.1f, %.1f) began=%d ended=%d",
+            NSStringFromClass([target class]), hit ? NSStringFromClass([hit class]) : @"nil",
+            centerInWindow.x, centerInWindow.y, began ? 1 : 0, ended ? 1 : 0);
+    return (began || ended) ? @"direct-touch" : @"";
+}
+
+#pragma mark - Strategy 5: semantic skip/close on ad-SDK objects
 
 static BOOL AACClassLooksLikeAdSDK(Class cls) {
     static NSArray<NSString *> *keys = nil;
@@ -300,6 +711,28 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
         addObject(cursor);
         cursor = cursor.superview;
         guard++;
+    }
+    // Also pull in ad-SDK objects referenced by ivars (e.g. a splash VC holding its ad/manager).
+    NSArray *initialObjects = [objects copy];
+    for (id obj in initialObjects) {
+        unsigned int ivarCount = 0;
+        Ivar *ivars = class_copyIvarList(object_getClass(obj), &ivarCount);
+        for (unsigned int i = 0; i < ivarCount; i++) {
+            const char *type = ivar_getTypeEncoding(ivars[i]);
+            if (!type || type[0] != '@') {
+                continue;
+            }
+            @try {
+                id value = object_getIvar(obj, ivars[i]);
+                if (value && AACClassLooksLikeAdSDK(object_getClass(value))) {
+                    addObject(value);
+                }
+            } @catch (__unused NSException *exception) {
+            }
+        }
+        if (ivars) {
+            free(ivars);
+        }
     }
 
     NSMutableArray<NSArray *> *candidates = [NSMutableArray array];

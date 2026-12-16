@@ -4,12 +4,18 @@
 /// 0 = TouchSynth screen tap on the resolved text leaf
 /// 1 = TouchSynth screen tap on an alternate point inside the target
 /// 2 = response chain: hit-test at the target point -> ancestor UIControl events / tap gesture targets
-/// 3 = semantic fallback: zero-argument skip/close selectors on ad-SDK objects in the ad layer
+/// 3 = gesture feed: synthesize a UITouch and feed it to the non-system gesture recognizers on the
+///     hit view's ancestor chain (their own state machine computes the real tap location)
+/// 4 = direct touch: synthesize a UITouch and call touchesBegan:/touchesEnded: on the hit view
+///     (default UIResponder forwarding reaches custom touch handlers up the chain)
+/// 5 = semantic fallback: zero-argument skip/close selectors on ad-SDK objects in the ad layer
 typedef NS_ENUM(NSInteger, AACClickStrategyStep) {
     AACClickStrategyTouchSynth = 0,
     AACClickStrategyTouchSynthRetap = 1,
     AACClickStrategyResponseChain = 2,
-    AACClickStrategySemantic = 3,
+    AACClickStrategyGestureFeed = 3,
+    AACClickStrategyDirectTouch = 4,
+    AACClickStrategySemantic = 5,
 };
 
 @interface AACClicker : NSObject
