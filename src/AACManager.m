@@ -90,6 +90,14 @@ static UIView *AACTopLevelContainer(UIView *view) {
 
 @property (nonatomic, copy) NSString *lastCandidateKey;
 @property (nonatomic, assign) NSTimeInterval lastCandidateLogTime;
+
+// Click strategy escalation for the current ad layer (see AACClickStrategyStep).
+@property (nonatomic, copy) NSString *strategyKey;
+@property (nonatomic, assign) NSInteger strategyStep;
+@property (nonatomic, assign) NSTimeInterval lastCandidateSeenTime;
+@property (nonatomic, copy) NSString *countdownRetryKey;
+@property (nonatomic, assign) BOOL countdownRetryArmed;
+@property (nonatomic, assign) NSTimeInterval lastCountdownWaitLogTime;
 @end
 
 @implementation AACManager
@@ -167,20 +175,23 @@ static UIView *AACTopLevelContainer(UIView *view) {
     if (clickMode.length == 0) {
         clickMode = @"auto";
     }
-    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ touchsynth=%@ gestureFallback=%@ imageOnlyDetection=%@",
+    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ touchsynth=%@ gestureFallback=%@ imageOnlyDetection=%@ waitCountdown=%@ semanticFallback=%@",
             bundleId, version,
             [self.config boolForKey:@"autoClickEnabled"] ? @"ON" : @"OBSERVE",
             [self.config doubleForKey:@"scoreThreshold"],
             clickMode,
             touchSynthReady ? @"YES" : @"NO",
             [self.config boolForKey:@"enableGestureFallback"] ? @"YES" : @"NO",
-            [self.config boolForKey:@"detectImageOnlyButtons"] ? @"YES" : @"NO");
+            [self.config boolForKey:@"detectImageOnlyButtons"] ? @"YES" : @"NO",
+            [self.config boolForKey:@"waitCountdownBeforeClick"] ? @"YES" : @"NO",
+            [self.config boolForKey:@"enableSemanticFallback"] ? @"YES" : @"NO");
     if (!touchSynthReady) {
         AACLogI(@"hint: TouchSynth is NOT loaded; inject libTouchSynth.dylib together with "
                 @"AdAutoClicker.dylib in TrollFools to enable real-touch clicks "
                 @"(non-UIControl skip views such as GDT splash can only be tapped with TouchSynth)");
     }
     [AACClicker logTouchSynthDiagnostics];
+    [AACClicker enableTouchSynthVerboseLogging];
 
     if ([self.config boolForKey:@"showLaunchToast"]) {
         __weak typeof(self) weakSelf = self;
@@ -333,6 +344,13 @@ static UIView *AACTopLevelContainer(UIView *view) {
     [self logTopCandidates:matches];
     if (!best) {
         [self resetPending];
+        // The ad layer is gone: forget the escalation state for the previous candidate.
+        if (self.strategyKey && (now - self.lastCandidateSeenTime) > 2.0) {
+            self.strategyKey = nil;
+            self.strategyStep = 0;
+            self.countdownRetryKey = nil;
+            self.countdownRetryArmed = NO;
+        }
         NSTimeInterval contextInterval = MAX(1.0, [self.config doubleForKey:@"observeLogInterval"]);
         if ((now - self.lastNoCandidateLogTime) >= contextInterval && self.scanner.lastAdContexts.count > 0) {
             self.lastNoCandidateLogTime = now;
@@ -340,6 +358,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
         }
         return;
     }
+    self.lastCandidateSeenTime = now;
 
     if (now < self.chainPauseUntil) {
         // Chained ad layers: several clicks happened in a row, back off briefly to avoid an endless loop.
@@ -392,22 +411,62 @@ static UIView *AACTopLevelContainer(UIView *view) {
     CGRect clickFrame = AACRelativeFrame(view, view.window);
     CGFloat clickScore = best.score;
     CGFloat clickThreshold = threshold;
+
+    NSInteger clickCountdown = AACCountdownValue(clickText);
+    if ([self.config boolForKey:@"waitCountdownBeforeClick"] && clickCountdown > 1) {
+        // Diagnostic mode: only tap once the countdown is nearly over (some SDKs ignore earlier taps).
+        if ((now - self.lastCountdownWaitLogTime) > 0.8) {
+            self.lastCountdownWaitLogTime = now;
+            AACLogD(@"waiting for countdown %ld before click (waitCountdownBeforeClick=true) key=%@",
+                    (long)clickCountdown, clickKey);
+        }
+        return; // keep pending state so the click happens as soon as the countdown reaches <= 1
+    }
     [self resetPending];
+
+    if (![clickKey isEqualToString:self.strategyKey ?: @""]) {
+        self.strategyKey = clickKey;
+        self.strategyStep = AACClickStrategyTouchSynth;
+    }
+    NSInteger step = self.strategyStep;
+    if (self.countdownRetryArmed && [self.countdownRetryKey isEqualToString:clickKey] &&
+        clickCountdown >= 0 && clickCountdown <= 1) {
+        // Earlier taps during the countdown failed: try one fresh touch tap when it is nearly over.
+        self.countdownRetryArmed = NO;
+        self.strategyStep = AACClickStrategyTouchSynth;
+        step = AACClickStrategyTouchSynth;
+        AACLogI(@"countdown reached %ld: retrying fresh touch tap on %@", (long)clickCountdown, clickKey);
+    }
+
+    // Aim at the actual "跳过" text label instead of a plain container whose centre may be blank.
+    UIView *tapView = AACTapTargetInView(view, [self.config arrayForKey:@"targetTexts"]) ?: view;
+    if (tapView != view) {
+        AACLogD(@"tap target resolved: container %@ -> %@ text=%@ frame=%@",
+                clickClass, NSStringFromClass([tapView class]), AACExtractText(tapView),
+                NSStringFromCGRect(AACRelativeFrame(tapView, tapView.window)));
+    }
 
     BOOL allowGesture = [self.config boolForKey:@"enableGestureFallback"];
     NSString *clickMode = [self.config stringForKey:@"clickMode"];
     if (clickMode.length == 0) {
         clickMode = @"auto";
     }
-    NSString *mechanism = [AACClicker performClickOnView:view
+    if (step >= AACClickStrategySemantic && ![self.config boolForKey:@"enableSemanticFallback"]) {
+        step = AACClickStrategyTouchSynth; // semantic fallback disabled: restart the cycle
+        self.strategyStep = step;
+    }
+    NSString *mechanism = [AACClicker performClickOnView:tapView
+                                           strategyStep:step
                                     allowGestureFallback:allowGesture
-                                                clickMode:clickMode];
+                                               clickMode:clickMode];
     if (mechanism.length == 0) {
-        AACLogE(@"click not dispatched: %@ (clickMode=%@ touchsynth=%@)",
-                clickKey, clickMode, [AACClicker isTouchSynthAvailable] ? @"YES" : @"NO");
+        AACLogE(@"click not dispatched: %@ (step=%ld countdown=%ld clickMode=%@ touchsynth=%@)",
+                clickKey, (long)step, (long)clickCountdown, clickMode,
+                [AACClicker isTouchSynthAvailable] ? @"YES" : @"NO");
         if (rule) {
             [self markRuleFailure:rule];
         }
+        [self advanceStrategyAfterFailureForKey:clickKey step:step countdown:clickCountdown];
         return;
     }
 
@@ -439,9 +498,10 @@ static UIView *AACTopLevelContainer(UIView *view) {
         self.clickChainStart = 0.0;
     }
 
-    AACLogI(@"CLICK method=%@ score=%.1f rule=%@ cls=%@ text=%@ frame=%@ nextIn=%.1fs chain=%ld",
-            mechanism, clickScore, rule[@"name"] ?: @"-", clickClass, clickText,
-            NSStringFromCGRect(clickFrame), MAX(0.3, nextCooldown), (long)self.clickChainCount);
+    AACLogI(@"CLICK method=%@ step=%ld countdown=%ld score=%.1f rule=%@ cls=%@ text=%@ frame=%@ nextIn=%.1fs chain=%ld",
+            mechanism, (long)step, (long)clickCountdown, clickScore, rule[@"name"] ?: @"-",
+            clickClass, clickText, NSStringFromCGRect(clickFrame),
+            MAX(0.3, nextCooldown), (long)self.clickChainCount);
 
     __weak typeof(self) weakSelf = self;
     __weak UIView *weakView = view;
@@ -450,82 +510,163 @@ static UIView *AACTopLevelContainer(UIView *view) {
     UIWindow *clickedWindow = view.window;
     UIViewController *clickedVC = AACNearestViewController(view);
     UIView *clickedContainer = AACTopLevelContainer(view);
-    NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    // Check early (0.4s) for fast dismissals, then again at verifyDelay for SDKs that animate out.
+    NSTimeInterval firstVerifyDelay = 0.4;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(firstVerifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         AACManager *strongSelf = weakSelf;
         if (!strongSelf) {
             return;
         }
-        UIView *clickedView = weakView;
-        BOOL gone = NO;
-        if (!clickedView || !clickedView.window || clickedView.hidden || clickedView.alpha < 0.05) {
-            gone = YES;
-        } else {
-            CGRect visibleRect = [clickedView convertRect:clickedView.bounds toView:clickedView.window];
-            if (!CGRectIntersectsRect(visibleRect, clickedView.window.bounds)) {
-                gone = YES;
-            }
-        }
-        BOOL newLayerDetected = NO;
-        if (gone) {
-            // A roaming button may be re-created while the SAME ad stays up: if a fresh control
-            // with the same identity is still in the same layer, the ad was NOT dismissed -> failure.
-            // But chained ads (splash ad A closes -> ad B appears with the same skip button) put the
-            // fresh control in a NEW window / VC / container. That means the previous click worked.
-            NSArray<AACMatch *> *afterMatches = [strongSelf.scanner scanWithConfig:strongSelf.config];
-            for (AACMatch *match in afterMatches) {
-                if (match.score < clickThreshold || ![match.key isEqualToString:clickKey]) {
-                    continue;
-                }
-                UIView *freshView = match.view;
-                UIWindow *freshWindow = freshView.window;
-                UIViewController *freshVC = AACNearestViewController(freshView);
-                UIView *freshContainer = AACTopLevelContainer(freshView);
-                BOOL sameWindow = (freshWindow == clickedWindow);
-                BOOL sameVC = (!clickedVC || !freshVC || freshVC == clickedVC);
-                BOOL sameContainer = (freshContainer == clickedContainer) && (clickedContainer.window != nil);
-                if (!sameWindow || !sameVC || !sameContainer) {
-                    gone = YES;
-                    newLayerDetected = YES;
-                    AACLogI(@"verify OK: old layer dismissed; same-key control now in a NEW layer "
-                            @"(window=%@ vc=%@->%@ container=%@->%@) key=%@",
-                            sameWindow ? @"same" : @"changed",
-                            NSStringFromClass([clickedVC class]) ?: @"-",
-                            NSStringFromClass([freshVC class]) ?: @"-",
-                            NSStringFromClass([clickedContainer class]) ?: @"-",
-                            NSStringFromClass([freshContainer class]) ?: @"-",
-                            clickKey);
-                } else {
-                    gone = NO;
-                    AACLogD(@"verify: same candidate still present after click: %@", clickKey);
-                }
-                break;
-            }
-        }
-        if (gone) {
-            AACLogI(@"verify OK: control gone after click (%@)%@",
-                    clickKey, newLayerDetected ? @" [next layer already showing]" : @"");
-            if (rule) {
-                [strongSelf markRuleSuccess:rule];
-            }
-            [strongSelf.overlay showToast:@"已自动点击"];
-        } else {
-            AACLogE(@"verify FAILED: control still visible (%@)", clickKey);
-            if ([mechanism isEqualToString:@"control"] && ![AACClicker isTouchSynthAvailable]) {
-                // Typical symptom of anti-automation: the ad SDK ignores/fakes a synthetic control event
-                // and pops another ad layer. A real UITouch chain (TouchSynth) is needed for those apps.
-                AACLogE(@"hint: click was sent as a bare UIControl event (no TouchSynth loaded); "
-                        @"install libTouchSynth.dylib and inject it together with AdAutoClicker.dylib "
-                        @"to use a real touch event chain");
-            }
-            if (rule) {
-                [strongSelf markRuleFailure:rule];
-            }
-            // Not a dead end: the rule stays enabled and the next attempt re-detects the ad layer,
-            // picks a fresh random point/duration and retries after the randomized cooldown.
-            [strongSelf.overlay showToast:@"点击后控件未消失，换个位置重试"];
-        }
+        [strongSelf evaluateClickForView:weakView
+                                     key:clickKey
+                           clickedWindow:clickedWindow
+                             clickedVC:clickedVC
+                       clickedContainer:clickedContainer
+                              threshold:clickThreshold
+                              mechanism:mechanism
+                                   rule:rule
+                                   step:step
+                       countdownAtClick:clickCountdown
+                            verifyRound:0
+                           firstVerifyDelay:firstVerifyDelay];
     });
+}
+
+- (void)advanceStrategyAfterFailureForKey:(NSString *)clickKey step:(NSInteger)step countdown:(NSInteger)countdown {
+    if (![self.strategyKey isEqualToString:clickKey ?: @""]) {
+        self.strategyKey = clickKey;
+        self.strategyStep = AACClickStrategyTouchSynth;
+    }
+    NSInteger nextStep = (step >= AACClickStrategySemantic) ? AACClickStrategyTouchSynth : step + 1;
+    if (nextStep >= AACClickStrategySemantic && ![self.config boolForKey:@"enableSemanticFallback"]) {
+        nextStep = AACClickStrategyTouchSynth;
+    }
+    self.strategyStep = nextStep;
+    if (countdown > 1) {
+        self.countdownRetryKey = clickKey;
+        self.countdownRetryArmed = YES;
+    }
+    AACLogI(@"next strategy for %@: step %ld -> %ld", clickKey, (long)step, (long)nextStep);
+}
+
+/// Verifies a click at 0.4s and (when still visible) again at verifyDelay, then either marks the
+/// rule successful or escalates to the next click strategy for the same ad layer.
+- (void)evaluateClickForView:(UIView *)clickedView
+                         key:(NSString *)clickKey
+               clickedWindow:(UIWindow *)clickedWindow
+                   clickedVC:(UIViewController *)clickedVC
+             clickedContainer:(UIView *)clickedContainer
+                    threshold:(CGFloat)clickThreshold
+                    mechanism:(NSString *)mechanism
+                         rule:(NSMutableDictionary *)rule
+                         step:(NSInteger)step
+             countdownAtClick:(NSInteger)clickCountdown
+                  verifyRound:(NSInteger)round
+             firstVerifyDelay:(NSTimeInterval)firstVerifyDelay {
+    BOOL gone = NO;
+    if (!clickedView || !clickedView.window || clickedView.hidden || clickedView.alpha < 0.05) {
+        gone = YES;
+    } else {
+        CGRect visibleRect = [clickedView convertRect:clickedView.bounds toView:clickedView.window];
+        if (!CGRectIntersectsRect(visibleRect, clickedView.window.bounds)) {
+            gone = YES;
+        }
+    }
+    BOOL newLayerDetected = NO;
+    if (gone) {
+        // A roaming button may be re-created while the SAME ad stays up: if a fresh control
+        // with the same identity is still in the same layer, the ad was NOT dismissed -> failure.
+        // But chained ads (splash ad A closes -> ad B appears with the same skip button) put the
+        // fresh control in a NEW window / VC / container. That means the previous click worked.
+        NSArray<AACMatch *> *afterMatches = [self.scanner scanWithConfig:self.config];
+        for (AACMatch *match in afterMatches) {
+            if (match.score < clickThreshold || ![match.key isEqualToString:clickKey]) {
+                continue;
+            }
+            UIView *freshView = match.view;
+            UIWindow *freshWindow = freshView.window;
+            UIViewController *freshVC = AACNearestViewController(freshView);
+            UIView *freshContainer = AACTopLevelContainer(freshView);
+            BOOL sameWindow = (freshWindow == clickedWindow);
+            BOOL sameVC = (!clickedVC || !freshVC || freshVC == clickedVC);
+            BOOL sameContainer = (freshContainer == clickedContainer) && (clickedContainer.window != nil);
+            if (!sameWindow || !sameVC || !sameContainer) {
+                gone = YES;
+                newLayerDetected = YES;
+                AACLogI(@"verify OK: old layer dismissed; same-key control now in a NEW layer "
+                        @"(window=%@ vc=%@->%@ container=%@->%@) key=%@",
+                        sameWindow ? @"same" : @"changed",
+                        NSStringFromClass([clickedVC class]) ?: @"-",
+                        NSStringFromClass([freshVC class]) ?: @"-",
+                        NSStringFromClass([clickedContainer class]) ?: @"-",
+                        NSStringFromClass([freshContainer class]) ?: @"-",
+                        clickKey);
+            } else {
+                gone = NO;
+                AACLogD(@"verify: same candidate still present after click: %@", clickKey);
+            }
+            break;
+        }
+    }
+    if (gone) {
+        AACLogI(@"verify OK: control gone after click (%@)%@",
+                clickKey, newLayerDetected ? @" [next layer already showing]" : @"");
+        if (rule) {
+            [self markRuleSuccess:rule];
+        }
+        self.strategyKey = nil;
+        self.strategyStep = AACClickStrategyTouchSynth;
+        self.countdownRetryKey = nil;
+        self.countdownRetryArmed = NO;
+        [self.overlay showToast:@"已自动点击"];
+        return;
+    }
+
+    // Still visible: take a second look at verifyDelay before declaring failure.
+    NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
+    if (round == 0 && verifyDelay > firstVerifyDelay + 0.05) {
+        AACLogD(@"verify: still visible %.1fs after click, re-checking at %.1fs",
+                firstVerifyDelay, verifyDelay);
+        __weak typeof(self) weakSelf = self;
+        __weak UIView *weakView = clickedView;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((verifyDelay - firstVerifyDelay) * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            AACManager *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            [strongSelf evaluateClickForView:weakView
+                                         key:clickKey
+                               clickedWindow:clickedWindow
+                                   clickedVC:clickedVC
+                             clickedContainer:clickedContainer
+                                    threshold:clickThreshold
+                                    mechanism:mechanism
+                                         rule:rule
+                                         step:step
+                             countdownAtClick:clickCountdown
+                                  verifyRound:1
+                             firstVerifyDelay:firstVerifyDelay];
+        });
+        return;
+    }
+
+    AACLogE(@"verify FAILED: control still visible (%@) method=%@ step=%ld countdown=%ld",
+            clickKey, mechanism, (long)step, (long)clickCountdown);
+    if ([mechanism isEqualToString:@"control"] && ![AACClicker isTouchSynthAvailable]) {
+        // Typical symptom of anti-automation: the ad SDK ignores/fakes a synthetic control event
+        // and pops another ad layer. A real UITouch chain (TouchSynth) is needed for those apps.
+        AACLogE(@"hint: click was sent as a bare UIControl event (no TouchSynth loaded); "
+                @"install libTouchSynth.dylib and inject it together with AdAutoClicker.dylib "
+                @"to use a real touch event chain");
+    }
+    if (rule) {
+        [self markRuleFailure:rule];
+    }
+    // Not a dead end: the next attempt uses the next strategy (fresh point -> response chain ->
+    // semantic skip/close) and a fresh random point/timing after the randomized cooldown.
+    [self advanceStrategyAfterFailureForKey:clickKey step:step countdown:clickCountdown];
+    [self.overlay showToast:@"点击后控件未消失，换方式重试"];
 }
 
 - (void)markRuleSuccess:(NSMutableDictionary *)rule {

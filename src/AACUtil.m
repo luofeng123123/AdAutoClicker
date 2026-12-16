@@ -229,6 +229,129 @@ UIWindow *AACFrontmostAppWindow(void) {
     return windows.firstObject;
 }
 
+BOOL AACViewTextMatchesTargets(UIView *view, NSArray *targetTexts) {
+    if (!view || targetTexts.count == 0) {
+        return NO;
+    }
+    NSString *text = nil;
+    if ([view isKindOfClass:[UILabel class]]) {
+        UILabel *label = (UILabel *)view;
+        text = label.text.length > 0 ? label.text : label.attributedText.string;
+        if (text.length == 0) {
+            text = view.accessibilityLabel;
+        }
+    } else {
+        text = view.accessibilityLabel;
+    }
+    if (text.length == 0 || text.length > 24) {
+        return NO;
+    }
+    NSString *norm = AACNormalizeText(text);
+    if (norm.length == 0) {
+        return NO;
+    }
+    for (NSString *target in targetTexts) {
+        if (![target isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *normalizedTarget = AACNormalizeText(target);
+        if (normalizedTarget.length > 0 && [norm containsString:normalizedTarget]) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void AACFindTapLeaf(UIView *root, NSArray *targetTexts, NSInteger depth, NSInteger *budget, UIView **best) {
+    if (!root || *budget <= 0 || depth > 5) {
+        return;
+    }
+    for (UIView *sub in root.subviews) {
+        if (*budget <= 0) {
+            return;
+        }
+        (*budget)--;
+        if (sub.hidden || sub.alpha < 0.02) {
+            continue;
+        }
+        if ([sub isKindOfClass:[UILabel class]] && AACViewTextMatchesTargets(sub, targetTexts)) {
+            CGRect frame = sub.frame;
+            if (frame.size.width > 2.0 && frame.size.height > 2.0) {
+                CGFloat area = frame.size.width * frame.size.height;
+                CGFloat bestArea = *best ? ((*best).frame.size.width * (*best).frame.size.height) : CGFLOAT_MAX;
+                if (!*best || area < bestArea) {
+                    *best = sub;
+                }
+            }
+        }
+        AACFindTapLeaf(sub, targetTexts, depth + 1, budget, best);
+    }
+}
+
+UIView *AACTapTargetInView(UIView *view, NSArray *targetTexts) {
+    if (!view || targetTexts.count == 0) {
+        return view;
+    }
+    // Controls already have correct hit-testing across their whole bounds; only plain containers
+    // need their text leaf resolved (the label can be offset far from the container centre).
+    if ([view isKindOfClass:[UIControl class]]) {
+        return view;
+    }
+    NSInteger budget = 200;
+    UIView *best = nil;
+    AACFindTapLeaf(view, targetTexts, 0, &budget, &best);
+    if (best && best.window && !best.hidden && best.alpha > 0.02) {
+        CGRect bestFrame = [best convertRect:best.bounds toView:view.window];
+        CGRect rootFrame = [view convertRect:view.bounds toView:view.window];
+        BOOL insideRoot = CGRectContainsRect(CGRectInset(rootFrame, -1.0, -1.0), bestFrame);
+        if (insideRoot && bestFrame.size.width > 4.0 && bestFrame.size.height > 4.0) {
+            return best;
+        }
+    }
+    return view;
+}
+
+NSInteger AACCountdownValue(NSString *text) {
+    if (![text isKindOfClass:[NSString class]] || text.length == 0) {
+        return -1;
+    }
+    static NSArray<NSRegularExpression *> *patterns = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSArray<NSString *> *sources = @[
+            @"(?:跳过|关闭|skip|close)\\s*[:：]?\\s*(\\d{1,2})",
+            @"(\\d{1,2})\\s*(?:s|秒)?\\s*(?:后)?\\s*(?:跳过|关闭|skip|close)",
+            @"(\\d{1,2})\\s*(?:s|秒)"
+        ];
+        NSMutableArray *list = [NSMutableArray array];
+        for (NSString *source in sources) {
+            NSRegularExpression *regex = [NSRegularExpression regularExpressionWithPattern:source
+                                                                                   options:NSRegularExpressionCaseInsensitive
+                                                                                     error:nil];
+            if (regex) {
+                [list addObject:regex];
+            }
+        }
+        patterns = [list copy];
+    });
+    NSString *lower = text.lowercaseString;
+    NSRange full = NSMakeRange(0, lower.length);
+    for (NSRegularExpression *regex in patterns) {
+        NSTextCheckingResult *result = [regex firstMatchInString:lower options:0 range:full];
+        if (result && result.numberOfRanges >= 2) {
+            NSRange range = [result rangeAtIndex:1];
+            if (range.location != NSNotFound && range.length > 0) {
+                NSString *digits = [lower substringWithRange:range];
+                NSInteger value = [digits integerValue];
+                if (value >= 0 && value <= 99) {
+                    return value;
+                }
+            }
+        }
+    }
+    return -1;
+}
+
 UIView *AACFindClickableAncestor(UIView *view) {
     UIView *current = view;
     NSInteger steps = 0;

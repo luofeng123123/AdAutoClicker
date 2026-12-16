@@ -14,6 +14,10 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 - 评分信号：目标文本（+3）、精确目标（+1）、倒计时文本（+2）、广告 SDK 类名关键词（+3）、高层级独立窗口（+1）、广告层（+3）、角落（+1，右上/右下/左下）、小按钮（+1，面积 ≤ 屏 6%）、已采集规则（+5，类名 + 父级类名链 + VC 类 + 文本匹配后不要求固定坐标）；文本提取覆盖 `UIButton` 的 `currentTitle`、`titleLabel`、attributedTitle 以及 iOS 15+ 的 `configuration.title`
 - 纯图片跳过按钮（无任何文字）：在已认定广告层内，按钮尺寸（≥16pt）、位于右上/右下/左下角、面积小的可交互控件自动达到阈值（3+1+1=5）被点击；自带其他文字的视图（如底部“隐私政策”链接）不加结构分；左上角不加成以免误点 App 返回键；滚动容器内不参与，可通过 `detectImageOnlyButtons=false` 关闭
 - 广告层内的自定义跳过控件（v0.1.6+）：广告层内除 `UIControl`/手势视图外，普通 `UIView`（可交互）以及文本命中“跳过/关闭”的 `UILabel` 也参与打分，配合 TouchSynth 点击其中心（优量汇 GDT 开屏的“跳过”就属于这种非 `UIControl` 视图）；面积超过窗口 30% 的视图扣 8 分并记“整屏容器”，避免点到广告根容器中心（CTA）
+- 点击失败后的分级重试（v0.1.7+）：同一广告层的点击校验失败后不再原样重复，而是按策略逐级升级：`step 0` TouchSynth 点真正的“跳过”文本标签（`AACTapTargetInView` 把纯容器解析到内部 `UILabel`，日志 `tap target resolved`）→ `step 1` 换目标内另一落点再点一次（`touchsynth-retap`）→ `step 2` 从命中视图沿响应链找可用 `UIControl` 发 down/up 或启用中的 `UITapGestureRecognizer` 直接触发 target/action（`control-chain` / `gesture-chain`）→ `step 3` 语义兜底：只在广告层的 SDK 对象（GDT/CSJ 等）上查找并调用无参 `skip*`/`close*`/`dismiss*` 方法（`semantic`，可用 `enableSemanticFallback=false` 关闭）；四步都失败后从头循环，仍受冷却、每分钟上限与连续层保护约束
+- 点击诊断（v0.1.7+）：启动时开启 TouchSynth 自带 verbose 日志（设备日志里出现 `[TouchSynth]` 行，能看到实际命中视图与事件投递路径）；每次点按前打印 `tap point (x, y) variant=.. target=.. hit=.. gestures=.. control=.. chain=..`，即该坐标上 UIKit hitTest 命中的视图与祖先链
+- 倒计时时机（v0.1.7+）：`CLICK` 与 `verify FAILED` 日志都带 `countdown=N`；倒计时 >1 时点击失败会自动记下，等倒计时到 ≤1 时补一次全新的 TouchSynth 点按；也可设 `waitCountdownBeforeClick=true` 让它只在倒计时 ≤1 时才点（用于判断某些 SDK 是否倒计时期间不响应跳过）
+- 校验时机（v0.1.7+）：点击后 0.4s 先查一次（快速关闭的广告立即判成功），仍可见时在 `verifyDelay`（默认 0.9s）再查一次，两次都未消失才判失败并升级策略；日志带 `method`/`step`/`countdown`
 - 非 `UIControl` 候选点击兜底：无 TouchSynth 时，会尝试候选按钮尺寸（≤窗口 20%）的可点击祖先执行控件事件/手势，不会向上爬到整屏滑动容器
 - 满屏乱跑的跳过按钮：候选身份不含坐标与倒计时数字（`跳过 3` / `跳过` 视为同一候选）；按钮被移动、重建或改文字只切换跟踪的最新视图，不重置稳定计时；点击后 0.9s 校验时若同身份候选仍存在则判为失败（避免按钮重建造成“假成功”）
 - 高风险词一票否决（支付/购买/开通/订阅/下载/安装/允许/同意/授权/登录/领取/抽奖及英文对应词）
@@ -112,7 +116,9 @@ bash scripts/build.sh
 | `userTouchQuiet` | 1.5 | 用户触摸后静默时长 |
 | `clickCooldown` | 2.0 | 两次点击冷却 |
 | `maxPerMinute` | 6 | 每分钟点击上限 |
-| `verifyDelay` | 0.9 | 点击后校验延迟 |
+| `verifyDelay` | 0.9 | 第二次校验延迟（0.4s 已先做一次快速校验） |
+| `waitCountdownBeforeClick` | false | 仅在“跳过”倒计时 ≤1 时才点击；默认 false（立即点，失败后在倒计时 ≤1 时自动补点一次） |
+| `enableSemanticFallback` | true | 允许最后一级语义兜底（在广告 SDK 对象上调用无参 skip/close/dismiss 方法）；false 则跳过该级 |
 | `ruleFailureWarnThreshold` | 5 | 连续校验失败达到多少次后写一条告警日志；规则不会自动停用，仍会换落点重试 |
 | `maxChainClicks` / `chainPauseSeconds` | 6 / 10 | 连续广告层单轮最多连点几次，达到后暂停多少秒 |
 | `observeLogInterval` | 2.0 | 同一候选在观察模式下的日志节流（无候选时的窗口上下文日志也按此节流） |
@@ -146,7 +152,7 @@ bash scripts/build.sh
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `touchsynth`）、`hint: TouchSynth is NOT loaded`、`TouchSynth diagnostics`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify FAILED`、`rule saved`、`rule failed N times in a row`。
+- 常用事件：`started`（含 `clickMode` / `touchsynth` / `waitCountdown` / `semanticFallback`）、`hint: TouchSynth is NOT loaded`、`TouchSynth diagnostics`、`TouchSynth verbose logging enabled`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`next strategy for ... step X -> Y`、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify FAILED`、`rule saved`、`rule failed N times in a row`。
 
 ## 兼容性与限制
 

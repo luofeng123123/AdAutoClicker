@@ -64,6 +64,11 @@
         // Each cooldown is multiplied by a random factor in [1-jitter, 1+jitter].
         @"clickCooldownJitter": @0.4,
         @"verifyDelay": @0.9,
+        // Diagnostic: when true, do not tap a "跳过 5" control until its countdown is <= 1.
+        @"waitCountdownBeforeClick": @NO,
+        // Last-resort strategy: invoke skip/close selectors on ad-SDK objects after synthetic
+        // touches and the response-chain strategy both failed to dismiss the ad.
+        @"enableSemanticFallback": @YES,
         // Consecutive verify failures after which a warning is logged. Rules are no longer disabled
         // automatically: automatic ad-layer detection keeps working without any rule.
         @"ruleFailureWarnThreshold": @5,

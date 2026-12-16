@@ -16,33 +16,7 @@
 /// YES when a (usually non-interactive) label carries skip/close target text. Inside an ad layer
 /// such a label is a valid tap target for TouchSynth because the parent control handles the touch.
 static BOOL AACViewTextLooksLikeSkipTarget(UIView *view, AACConfig *config) {
-    NSString *text = nil;
-    if ([view isKindOfClass:[UILabel class]]) {
-        UILabel *label = (UILabel *)view;
-        text = label.text.length > 0 ? label.text : label.attributedText.string;
-        if (text.length == 0) {
-            text = view.accessibilityLabel;
-        }
-    } else {
-        text = view.accessibilityLabel;
-    }
-    if (text.length == 0 || text.length > 24) {
-        return NO;
-    }
-    NSString *norm = AACNormalizeText(text);
-    if (norm.length == 0) {
-        return NO;
-    }
-    for (NSString *target in [config arrayForKey:@"targetTexts"]) {
-        if (![target isKindOfClass:[NSString class]]) {
-            continue;
-        }
-        NSString *normalizedTarget = AACNormalizeText(target);
-        if (normalizedTarget.length > 0 && [norm containsString:normalizedTarget]) {
-            return YES;
-        }
-    }
-    return NO;
+    return AACViewTextMatchesTargets(view, [config arrayForKey:@"targetTexts"]);
 }
 
 @implementation AACScanner

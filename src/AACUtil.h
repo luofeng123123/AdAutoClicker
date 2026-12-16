@@ -35,6 +35,18 @@ BOOL AACIsSystemChromeWindow(UIWindow *window);
 /// Walk up from a hit-tested view to the nearest clickable control/gesture view.
 UIView *AACFindClickableAncestor(UIView *view);
 
+/// YES when the view's own text / accessibility label matches one of targetTexts
+/// (same rules used by AACScanner: label text, <= 24 chars, normalized contains target).
+BOOL AACViewTextMatchesTargets(UIView *view, NSArray *targetTexts);
+
+/// Deepest visible descendant text label matching targetTexts inside a candidate container
+/// (e.g. the GDTDLLabel showing "跳过" inside a plain UIView), or `view` itself when none exists.
+/// Used to aim synthesized taps at the actual text instead of the container's centre.
+UIView *AACTapTargetInView(UIView *view, NSArray *targetTexts);
+
+/// Countdown number in strings such as "跳过 5", "5s 后跳过", "跳过广告3" -> 5/3; -1 when absent.
+NSInteger AACCountdownValue(NSString *text);
+
 #ifdef __cplusplus
 }
 #endif
