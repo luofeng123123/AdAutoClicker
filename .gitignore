@@ -1,0 +1,7 @@
+build/
+dist/
+*.dylib
+.DS_Store
+xcuserdata/
+*.xcworkspace/
+*.xcodeproj/

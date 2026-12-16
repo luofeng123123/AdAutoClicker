@@ -1,0 +1,356 @@
+#import "AACManager.h"
+#import "AACConfig.h"
+#import "AACLogger.h"
+#import "AACScanner.h"
+#import "AACMatch.h"
+#import "AACClicker.h"
+#import "AACOverlay.h"
+#import "AACUtil.h"
+#import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
+#import <dispatch/dispatch.h>
+
+@interface UIApplication (AACTouchHook)
+- (void)aac_sendEvent:(UIEvent *)event;
+@end
+
+@implementation UIApplication (AACTouchHook)
+- (void)aac_sendEvent:(UIEvent *)event {
+    [self aac_sendEvent:event];
+    if (event.type == UIEventTypeTouches && [event allTouches].count > 0) {
+        [[AACManager shared] recordUserTouch];
+    }
+}
+@end
+
+@interface AACManager () <AACOverlayDelegate>
+@property (nonatomic, assign) BOOL started;
+@property (nonatomic, copy) NSString *bundleId;
+@property (nonatomic, strong) AACConfig *config;
+@property (nonatomic, strong) AACScanner *scanner;
+@property (nonatomic, strong) AACOverlay *overlay;
+@property (nonatomic, strong) NSTimer *timer;
+
+@property (nonatomic, assign) NSTimeInterval lastUserTouch;
+@property (nonatomic, assign) NSTimeInterval lastClickTime;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *clickTimes;
+
+@property (nonatomic, copy) NSString *pendingKey;
+@property (nonatomic, weak) UIView *pendingView;
+@property (nonatomic, assign) NSTimeInterval pendingSince;
+
+@property (nonatomic, copy) NSString *lastCandidateKey;
+@property (nonatomic, assign) NSTimeInterval lastCandidateLogTime;
+@end
+
+@implementation AACManager
+
++ (instancetype)shared {
+    static AACManager *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[AACManager alloc] init];
+        instance.clickTimes = [NSMutableArray array];
+        instance.lastUserTouch = CACurrentMediaTime();
+    });
+    return instance;
+}
+
+#pragma mark - Start
+
+- (void)start {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self start];
+        });
+        return;
+    }
+    if (self.started) {
+        return;
+    }
+    NSString *bundleId = [NSBundle mainBundle].bundleIdentifier;
+    if (bundleId.length == 0) {
+        return;
+    }
+    if ([[[NSBundle mainBundle].bundlePath pathExtension] isEqualToString:@"appex"]) {
+        return;
+    }
+    if (NSClassFromString(@"UIApplication") == nil) {
+        return;
+    }
+
+    self.started = YES;
+    self.bundleId = bundleId;
+    self.config = [AACConfig shared];
+    [self.config loadIfNeeded];
+
+    if ([bundleId hasPrefix:@"com.apple."] && ![self.config boolForKey:@"allowSystemApps"]) {
+        AACLogI(@"skip system app %@ (allowSystemApps=false)", bundleId);
+        return;
+    }
+    if (![self.config boolForKey:@"enabled"]) {
+        AACLogI(@"disabled by config: %@", bundleId);
+        return;
+    }
+
+    [self installSendEventHook];
+
+    self.scanner = [[AACScanner alloc] init];
+    self.lastUserTouch = CACurrentMediaTime();
+    self.overlay = [[AACOverlay alloc] initWithConfig:self.config delegate:self];
+    if ([self.config boolForKey:@"showFloatingBall"]) {
+        [self.overlay install];
+    }
+
+    NSNotificationCenter *center = [NSNotificationCenter defaultCenter];
+    [center addObserver:self selector:@selector(appDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [center addObserver:self selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+    [center addObserver:self selector:@selector(appDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+
+    NSTimeInterval interval = MAX(0.1, [self.config doubleForKey:@"scanIntervalMs"] / 1000.0);
+    self.timer = [NSTimer timerWithTimeInterval:interval target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+
+    NSString *version = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
+    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f mode=%@",
+            bundleId, version,
+            [self.config boolForKey:@"autoClickEnabled"] ? @"ON" : @"OBSERVE",
+            [self.config doubleForKey:@"scoreThreshold"],
+            [self.config boolForKey:@"enableGestureFallback"] ? @"gesture-fallback" : @"control-only");
+
+    if ([self.config boolForKey:@"showLaunchToast"]) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            AACManager *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            BOOL autoClick = [strongSelf.config boolForKey:@"autoClickEnabled"];
+            [strongSelf.overlay showToast:autoClick ? @"AdAutoClicker：自动点击已开启" : @"AdAutoClicker：观察模式，点悬浮球设置"];
+        });
+    }
+}
+
+- (void)installSendEventHook {
+    static BOOL installed = NO;
+    if (installed) {
+        return;
+    }
+    installed = YES;
+    Method original = class_getInstanceMethod([UIApplication class], @selector(sendEvent:));
+    Method swizzled = class_getInstanceMethod([UIApplication class], @selector(aac_sendEvent:));
+    if (original && swizzled) {
+        method_exchangeImplementations(original, swizzled);
+    }
+}
+
+- (void)recordUserTouch {
+    self.lastUserTouch = CACurrentMediaTime();
+}
+
+#pragma mark - Notifications
+
+- (void)appDidBecomeActive:(NSNotification *)notification {
+    self.lastUserTouch = CACurrentMediaTime();
+    [self resetPending];
+}
+
+- (void)appWillResignActive:(NSNotification *)notification {
+    [self resetPending];
+}
+
+- (void)appDidEnterBackground:(NSNotification *)notification {
+    [self resetPending];
+}
+
+#pragma mark - Scanning / clicking
+
+- (void)resetPending {
+    self.pendingKey = nil;
+    self.pendingView = nil;
+    self.pendingSince = 0.0;
+}
+
+- (void)pruneClickTimes:(NSTimeInterval)now {
+    NSIndexSet *expired = [self.clickTimes indexesOfObjectsPassingTest:^BOOL(NSNumber *obj, NSUInteger idx, BOOL *stop) {
+        return (now - obj.doubleValue) >= 60.0;
+    }];
+    if (expired.count > 0) {
+        [self.clickTimes removeObjectsAtIndexes:expired];
+    }
+}
+
+- (void)logCandidate:(AACMatch *)match {
+    if (!match) {
+        self.lastCandidateKey = nil;
+        return;
+    }
+    NSTimeInterval now = CACurrentMediaTime();
+    NSTimeInterval logInterval = MAX(0.5, [self.config doubleForKey:@"observeLogInterval"]);
+    if ([match.key isEqualToString:self.lastCandidateKey ?: @""] && (now - self.lastCandidateLogTime) < logInterval) {
+        return;
+    }
+    self.lastCandidateKey = match.key;
+    self.lastCandidateLogTime = now;
+
+    BOOL autoClick = [self.config boolForKey:@"autoClickEnabled"];
+    id ruleName = match.rule[@"name"];
+    AACLogI(@"%@ score=%.1f cls=%@ text=%@ frame=%@ reason=%@ rule=%@",
+            autoClick ? @"candidate" : @"would-click",
+            match.score,
+            NSStringFromClass([match.view class]),
+            AACExtractText(match.view),
+            NSStringFromCGRect(AACRelativeFrame(match.view, match.view.window)),
+            match.reason,
+            [ruleName isKindOfClass:[NSString class]] && [ruleName length] > 0 ? ruleName : @"-");
+}
+
+- (void)tick {
+    if (![self.config boolForKey:@"enabled"]) {
+        return;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState != UIApplicationStateActive) {
+        return;
+    }
+    if ([self.overlay isBusy]) {
+        [self resetPending];
+        return;
+    }
+
+    NSArray<AACMatch *> *matches = [self.scanner scanWithConfig:self.config];
+    CGFloat threshold = MAX(1.0, [self.config doubleForKey:@"scoreThreshold"]);
+    AACMatch *best = nil;
+    for (AACMatch *match in matches) {
+        if (match.score >= threshold) {
+            best = match;
+            break;
+        }
+    }
+    [self logCandidate:best];
+    if (!best) {
+        [self resetPending];
+        return;
+    }
+
+    NSTimeInterval now = CACurrentMediaTime();
+    if ((now - self.lastUserTouch) < [self.config doubleForKey:@"userTouchQuiet"]) {
+        [self resetPending];
+        return;
+    }
+    if ((now - self.lastClickTime) < [self.config doubleForKey:@"clickCooldown"]) {
+        return;
+    }
+    [self pruneClickTimes:now];
+    if ((NSInteger)self.clickTimes.count >= [self.config integerForKey:@"maxPerMinute"]) {
+        [self resetPending];
+        return;
+    }
+
+    if (![best.key isEqualToString:self.pendingKey ?: @""] || self.pendingView != best.view) {
+        self.pendingKey = best.key;
+        self.pendingView = best.view;
+        self.pendingSince = now;
+        AACLogD(@"pending score=%.1f %@ (%@)", best.score, best.key, best.reason);
+        return;
+    }
+    if ((now - self.pendingSince) < [self.config doubleForKey:@"stableDuration"]) {
+        return;
+    }
+    if (![self.config boolForKey:@"autoClickEnabled"]) {
+        // Observation mode: keep the pending candidate so switching auto on does not need re-stabilizing.
+        return;
+    }
+
+    UIView *view = best.view;
+    NSMutableDictionary *rule = best.rule;
+    NSString *clickKey = best.key;
+    NSString *clickClass = NSStringFromClass([view class]);
+    NSString *clickText = AACExtractText(view);
+    CGRect clickFrame = AACRelativeFrame(view, view.window);
+    CGFloat clickScore = best.score;
+    [self resetPending];
+
+    BOOL allowGesture = [self.config boolForKey:@"enableGestureFallback"];
+    if (![AACClicker clickView:view allowGestureFallback:allowGesture]) {
+        AACLogE(@"click not dispatched: %@", clickKey);
+        if (rule) {
+            [self markRuleFailure:rule];
+        }
+        return;
+    }
+
+    self.lastClickTime = now;
+    [self.clickTimes addObject:@(now)];
+    [self pruneClickTimes:now];
+    AACLogI(@"CLICK score=%.1f rule=%@ cls=%@ text=%@ frame=%@",
+            clickScore, rule[@"name"] ?: @"-", clickClass, clickText, NSStringFromCGRect(clickFrame));
+
+    __weak typeof(self) weakSelf = self;
+    __weak UIView *weakView = view;
+    NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(verifyDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        AACManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        BOOL gone = (weakView == nil) || (weakView.window == nil) || weakView.hidden || weakView.alpha < 0.05;
+        if (gone) {
+            AACLogI(@"verify OK: control gone after click (%@)", clickKey);
+            if (rule) {
+                [strongSelf markRuleSuccess:rule];
+            }
+            [strongSelf.overlay showToast:@"已自动点击"];
+        } else {
+            AACLogE(@"verify FAILED: control still visible (%@)", clickKey);
+            if (rule) {
+                [strongSelf markRuleFailure:rule];
+            }
+            [strongSelf.overlay showToast:@"点击后控件未消失，已记为失败"];
+        }
+    });
+}
+
+- (void)markRuleSuccess:(NSMutableDictionary *)rule {
+    if (![rule isKindOfClass:[NSMutableDictionary class]]) {
+        return;
+    }
+    rule[@"hits"] = @([rule[@"hits"] integerValue] + 1);
+    rule[@"fails"] = @0;
+    [self.config saveRules];
+}
+
+- (void)markRuleFailure:(NSMutableDictionary *)rule {
+    if (![rule isKindOfClass:[NSMutableDictionary class]]) {
+        return;
+    }
+    NSInteger fails = [rule[@"fails"] integerValue] + 1;
+    rule[@"fails"] = @(fails);
+    if (fails >= 3 && [rule[@"enabled"] boolValue]) {
+        rule[@"enabled"] = @NO;
+        AACLogE(@"rule disabled after %ld failures: %@", (long)fails, rule[@"name"] ?: @"");
+        [self.overlay showToast:@"规则连续失败，已自动停用"];
+    }
+    [self.config saveRules];
+}
+
+#pragma mark - AACOverlayDelegate
+
+- (void)overlay:(AACOverlay *)overlay didCaptureRule:(NSMutableDictionary *)rule {
+    [self.config addRule:rule];
+    [self.config setObject:@YES forKey:@"autoClickEnabled"];
+    [self resetPending];
+    AACLogI(@"rule saved & auto enabled: cls=%@ text=%@ frame=%@",
+            rule[@"controlClass"] ?: @"", rule[@"rawText"] ?: @"", rule[@"relFrame"] ?: @[]);
+    [overlay showToast:@"规则已保存，自动点击已开启"];
+}
+
+- (void)overlayDidRequestClearRules:(AACOverlay *)overlay {
+    [self.config removeAllRules];
+    [self resetPending];
+    AACLogI(@"all rules cleared for %@", self.bundleId);
+    [overlay showToast:@"本 App 规则已清空"];
+}
+
+@end

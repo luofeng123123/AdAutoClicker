@@ -1,0 +1,20 @@
+#import <UIKit/UIKit.h>
+#import "AACConfig.h"
+
+@class AACOverlay;
+
+@protocol AACOverlayDelegate <NSObject>
+- (void)overlay:(AACOverlay *)overlay didCaptureRule:(NSMutableDictionary *)rule;
+- (void)overlayDidRequestClearRules:(AACOverlay *)overlay;
+@end
+
+@interface AACOverlay : NSObject
+
+- (instancetype)initWithConfig:(AACConfig *)config delegate:(id<AACOverlayDelegate>)delegate;
+/// Creates the floating-window UI. Safe to call once on the main thread.
+- (void)install;
+/// YES while teaching or while one of our own panels is presented.
+- (BOOL)isBusy;
+- (void)showToast:(NSString *)text;
+
+@end

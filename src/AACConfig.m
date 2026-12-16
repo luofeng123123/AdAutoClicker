@@ -1,0 +1,233 @@
+#import "AACConfig.h"
+#import "AACLogger.h"
+#import "AACUtil.h"
+
+@interface AACConfig ()
++ (NSDictionary *)defaultValues;
+@property (nonatomic, copy) NSString *bundleId;
+@property (nonatomic, copy) NSString *dataDir;
+@property (nonatomic, copy) NSString *configPath;
+@property (nonatomic, copy) NSString *rulesPath;
+@property (nonatomic, strong) NSMutableDictionary *defaults;
+@property (nonatomic, strong) NSMutableDictionary *values;
+@property (nonatomic, strong) NSMutableArray<NSMutableDictionary *> *ruleList;
+@end
+
+@implementation AACConfig
+
++ (instancetype)shared {
+    static AACConfig *instance;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        instance = [[AACConfig alloc] init];
+        instance.bundleId = [NSBundle mainBundle].bundleIdentifier ?: @"unknown";
+        instance.dataDir = AACDataDirectory();
+        instance.configPath = [instance.dataDir stringByAppendingPathComponent:@"config.json"];
+        instance.rulesPath = [instance.dataDir stringByAppendingPathComponent:@"rules.json"];
+        instance.ruleList = [NSMutableArray array];
+        instance.defaults = [[self class] defaultValues];
+        instance.values = [instance.defaults mutableCopy];
+        [[NSFileManager defaultManager] createDirectoryAtPath:instance.dataDir
+                                  withIntermediateDirectories:YES
+                                                   attributes:nil
+                                                        error:nil];
+    });
+    return instance;
+}
+
++ (NSDictionary *)defaultValues {
+    return @{
+        @"enabled": @YES,
+        // Observation mode by default: detect + log only, never click.
+        @"autoClickEnabled": @NO,
+        @"showFloatingBall": @YES,
+        @"showToast": @YES,
+        @"showLaunchToast": @YES,
+        @"allowSystemApps": @NO,
+        @"enableGestureFallback": @NO,
+
+        @"scoreThreshold": @5,
+        @"scanIntervalMs": @250,
+        @"stableDuration": @0.25,
+        @"userTouchQuiet": @1.5,
+        @"clickCooldown": @2.0,
+        @"verifyDelay": @0.9,
+        @"maxPerMinute": @6,
+        @"maxDepth": @12,
+        @"maxNodes": @2500,
+        @"observeLogInterval": @2.0,
+
+        @"targetTexts": @[
+            @"跳过", @"关闭", @"Skip", @"Close", @"×", @"✕", @"✖",
+            @"我知道了", @"以后再说", @"Not now", @"No thanks", @"No, thanks"
+        ],
+        @"riskyWords": @[
+            @"支付", @"购买", @"开通", @"订阅", @"续费", @"下载", @"安装", @"允许", @"同意",
+            @"授权", @"登录", @"注册", @"领取", @"抽奖", @"立即体验", @"立即下载",
+            @"pay", @"buy", @"purchase", @"subscribe", @"subscription", @"order",
+            @"install", @"download", @"login", @"signin", @"sign in", @"signup", @"sign up",
+            @"register", @"allow", @"continue", @"confirm", @"submit", @"open"
+        ],
+        @"classKeywords": @[
+            @"splash", @"interstitial", @"rewarded", @"appopen", @"appopenad",
+            @"gdt", @"csj", @"buad", @"ksad", @"pangle", @"applovin", @"unityads",
+            @"vungle", @"mintegral", @"sigmob", @"baidumob", @"mobads", @"admob",
+            @"adview", @"advert", @"admanager", @"adcontroller", @"adpresenter",
+            @"adwindow", @"adpopup", @"adalert"
+        ]
+    };
+}
+
+- (void)loadIfNeeded {
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        NSMutableDictionary *merged = [self.defaults mutableCopy];
+        NSData *data = [NSData dataWithContentsOfFile:self.configPath];
+        if (data.length > 0) {
+            id object = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+            if ([object isKindOfClass:[NSDictionary class]]) {
+                [(NSDictionary *)object enumerateKeysAndObjectsUsingBlock:^(id key, id value, BOOL *stop) {
+                    if ([key isKindOfClass:[NSString class]]) {
+                        merged[key] = value;
+                    }
+                }];
+            }
+        }
+        self.values = merged;
+        if (![[NSFileManager defaultManager] fileExistsAtPath:self.configPath]) {
+            [self saveConfig];
+        }
+        [self reloadRules];
+    });
+}
+
+- (void)saveConfig {
+    @synchronized (self) {
+        if (!self.values) {
+            return;
+        }
+        NSData *data = [NSJSONSerialization dataWithJSONObject:self.values
+                                                       options:NSJSONWritingPrettyPrinted
+                                                         error:nil];
+        if (data) {
+            [data writeToFile:self.configPath atomically:YES];
+        }
+    }
+}
+
+- (void)saveRules {
+    @synchronized (self) {
+        NSData *data = [NSJSONSerialization dataWithJSONObject:self.ruleList ?: @[]
+                                                       options:NSJSONWritingPrettyPrinted
+                                                         error:nil];
+        if (data) {
+            [data writeToFile:self.rulesPath atomically:YES];
+        }
+    }
+}
+
+- (void)reloadRules {
+    @synchronized (self) {
+        [self.ruleList removeAllObjects];
+        NSData *data = [NSData dataWithContentsOfFile:self.rulesPath];
+        if (data.length > 0) {
+            id object = [NSJSONSerialization JSONObjectWithData:data options:NSJSONReadingMutableContainers error:nil];
+            if ([object isKindOfClass:[NSArray class]]) {
+                for (id item in (NSArray *)object) {
+                    if ([item isKindOfClass:[NSDictionary class]]) {
+                        [self.ruleList addObject:[(NSDictionary *)item mutableCopy]];
+                    }
+                }
+            }
+        }
+    }
+}
+
+- (id)objectForKey:(NSString *)key {
+    if (key.length == 0) {
+        return nil;
+    }
+    return self.values[key];
+}
+
+- (BOOL)boolForKey:(NSString *)key {
+    id value = [self objectForKey:key];
+    if ([value respondsToSelector:@selector(boolValue)]) {
+        return [value boolValue];
+    }
+    return NO;
+}
+
+- (NSInteger)integerForKey:(NSString *)key {
+    id value = [self objectForKey:key];
+    if ([value respondsToSelector:@selector(integerValue)]) {
+        return [value integerValue];
+    }
+    return 0;
+}
+
+- (double)doubleForKey:(NSString *)key {
+    id value = [self objectForKey:key];
+    if ([value respondsToSelector:@selector(doubleValue)]) {
+        return [value doubleValue];
+    }
+    return 0.0;
+}
+
+- (NSArray *)arrayForKey:(NSString *)key {
+    id value = [self objectForKey:key];
+    if ([value isKindOfClass:[NSArray class]]) {
+        return (NSArray *)value;
+    }
+    return @[];
+}
+
+- (NSString *)stringForKey:(NSString *)key {
+    id value = [self objectForKey:key];
+    if ([value isKindOfClass:[NSString class]]) {
+        return (NSString *)value;
+    }
+    return @"";
+}
+
+- (void)setObject:(id)value forKey:(NSString *)key {
+    if (key.length == 0) {
+        return;
+    }
+    @synchronized (self) {
+        if (value) {
+            self.values[key] = value;
+        } else {
+            [self.values removeObjectForKey:key];
+        }
+    }
+    [self saveConfig];
+}
+
+- (NSArray<NSMutableDictionary *> *)rules {
+    @synchronized (self) {
+        return [self.ruleList copy];
+    }
+}
+
+- (void)addRule:(NSMutableDictionary *)rule {
+    if (!rule) {
+        return;
+    }
+    @synchronized (self) {
+        if (self.ruleList.count >= 100) {
+            [self.ruleList removeLastObject];
+        }
+        [self.ruleList insertObject:rule atIndex:0];
+    }
+    [self saveRules];
+}
+
+- (void)removeAllRules {
+    @synchronized (self) {
+        [self.ruleList removeAllObjects];
+    }
+    [self saveRules];
+}
+
+@end

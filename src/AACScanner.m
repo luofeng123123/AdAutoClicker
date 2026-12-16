@@ -1,0 +1,109 @@
+#import "AACScanner.h"
+#import "AACMatcher.h"
+#import "AACUtil.h"
+
+@interface AACScanner ()
+@property (nonatomic, weak) AACConfig *config;
+@property (nonatomic, weak) UIWindow *currentWindow;
+@property (nonatomic, strong) NSMutableArray<AACMatch *> *matches;
+@property (nonatomic, assign) NSInteger budget;
+@property (nonatomic, assign) NSInteger maxDepth;
+@end
+
+@implementation AACScanner
+
+- (NSArray<AACMatch *> *)scanWithConfig:(AACConfig *)config {
+    self.config = config;
+    self.matches = [NSMutableArray array];
+    self.budget = MAX((NSInteger)200, [config integerForKey:@"maxNodes"]);
+    self.maxDepth = MAX((NSInteger)3, [config integerForKey:@"maxDepth"]);
+
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    UIWindow *keyWindow = [UIApplication sharedApplication].keyWindow;
+    windows = [windows sortedArrayUsingComparator:^NSComparisonResult(UIWindow *a, UIWindow *b) {
+        if (a == keyWindow && b != keyWindow) {
+            return NSOrderedAscending;
+        }
+        if (b == keyWindow && a != keyWindow) {
+            return NSOrderedDescending;
+        }
+        if (a.windowLevel > b.windowLevel) {
+            return NSOrderedAscending;
+        }
+        if (a.windowLevel < b.windowLevel) {
+            return NSOrderedDescending;
+        }
+        return NSOrderedSame;
+    }];
+
+    for (UIWindow *window in windows) {
+        if (self.budget <= 0) {
+            break;
+        }
+        if (!window || window.hidden || window.alpha < 0.05) {
+            continue;
+        }
+        if (window.bounds.size.width <= 0.0 || window.bounds.size.height <= 0.0) {
+            continue;
+        }
+        if (window.tag == 0x41414301 || window.tag == 0x41414302) {
+            continue;
+        }
+        if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
+            continue;
+        }
+        self.currentWindow = window;
+        [self scanView:window depth:0];
+    }
+
+    [self.matches sortUsingComparator:^NSComparisonResult(AACMatch *a, AACMatch *b) {
+        if (a.score > b.score) {
+            return NSOrderedAscending;
+        }
+        if (a.score < b.score) {
+            return NSOrderedDescending;
+        }
+        return [a.key compare:b.key];
+    }];
+
+    return [self.matches copy];
+}
+
+- (void)scanView:(UIView *)view depth:(NSInteger)depth {
+    if (self.budget <= 0 || !view) {
+        return;
+    }
+    if (view.hidden || view.alpha < 0.02) {
+        return;
+    }
+    self.budget--;
+
+    BOOL candidate = NO;
+    if ([view isKindOfClass:[UIControl class]]) {
+        UIControl *control = (UIControl *)view;
+        if (control.enabled && control.userInteractionEnabled) {
+            candidate = YES;
+        }
+    } else if (view.gestureRecognizers.count > 0 && view.userInteractionEnabled) {
+        candidate = YES;
+    }
+
+    if (candidate && self.currentWindow) {
+        AACMatch *match = [AACMatcher evaluateView:view window:self.currentWindow config:self.config];
+        if (match) {
+            [self.matches addObject:match];
+        }
+    }
+
+    if (depth >= self.maxDepth) {
+        return;
+    }
+    for (UIView *subview in view.subviews) {
+        if (self.budget <= 0) {
+            break;
+        }
+        [self scanView:subview depth:depth + 1];
+    }
+}
+
+@end

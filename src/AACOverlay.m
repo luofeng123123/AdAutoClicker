@@ -1,0 +1,585 @@
+#import "AACOverlay.h"
+#import "AACUtil.h"
+#import "AACLogger.h"
+#import <dispatch/dispatch.h>
+
+static const NSInteger kAACBallWindowTag = 0x41414301;
+static const NSInteger kAACTeachWindowTag = 0x41414302;
+
+#pragma mark - Overlay window (pass-through except the floating button)
+
+@interface AACOverlayWindow : UIWindow
+@property (nonatomic, weak) UIView *interactiveView;
+@end
+
+@implementation AACOverlayWindow
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *hit = [super hitTest:point withEvent:event];
+    if (self.rootViewController.presentedViewController != nil) {
+        return hit;
+    }
+    if (hit && self.interactiveView && [hit isDescendantOfView:self.interactiveView]) {
+        return hit;
+    }
+    // Everything else falls through to the host app.
+    return nil;
+}
+
+@end
+
+#pragma mark - Log viewer
+
+@interface AACLogViewController : UIViewController
+@end
+
+@implementation AACLogViewController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = [UIColor systemBackgroundColor];
+    CGFloat width = self.view.bounds.size.width;
+    CGFloat height = self.view.bounds.size.height;
+
+    UILabel *title = [[UILabel alloc] initWithFrame:CGRectMake(16, 58, width - 110, 32)];
+    title.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    title.text = @"AdAutoClicker 日志（最近 300 行）";
+    title.font = [UIFont boldSystemFontOfSize:16.0];
+    [self.view addSubview:title];
+
+    UIButton *close = [UIButton buttonWithType:UIButtonTypeSystem];
+    close.frame = CGRectMake(width - 80, 56, 64, 36);
+    close.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin;
+    [close setTitle:@"关闭" forState:UIControlStateNormal];
+    close.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightMedium];
+    [close addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:close];
+
+    UITextView *textView = [[UITextView alloc] initWithFrame:CGRectMake(12, 98, width - 24, height - 112)];
+    textView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    textView.editable = NO;
+    textView.selectable = YES;
+    textView.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+    textView.backgroundColor = [UIColor secondarySystemBackgroundColor];
+    textView.layer.cornerRadius = 8.0;
+    textView.text = AACLogRecentLines(300);
+    [self.view addSubview:textView];
+}
+
+- (void)closeTapped {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end
+
+#pragma mark - Overlay
+
+@interface AACOverlay () <UIGestureRecognizerDelegate>
+@property (nonatomic, strong) AACConfig *config;
+@property (nonatomic, weak) id<AACOverlayDelegate> delegate;
+
+@property (nonatomic, strong) AACOverlayWindow *ballWindow;
+@property (nonatomic, strong) UIButton *ballButton;
+@property (nonatomic, strong) UILabel *toastLabel;
+@property (nonatomic, assign) NSInteger toastGeneration;
+@property (nonatomic, assign) CGPoint panStartCenter;
+
+@property (nonatomic, assign) BOOL capturing;
+@property (nonatomic, strong) UIWindow *teachWindow;
+@property (nonatomic, strong) UIViewController *teachRootController;
+@property (nonatomic, strong) UIView *teachBanner;
+@property (nonatomic, strong) UILabel *teachLabel;
+@property (nonatomic, strong) UIButton *teachCancelButton;
+@property (nonatomic, weak) UIWindow *previousKeyWindow;
+@end
+
+@implementation AACOverlay
+
+- (instancetype)initWithConfig:(AACConfig *)config delegate:(id<AACOverlayDelegate>)delegate {
+    self = [super init];
+    if (self) {
+        _config = config;
+        _delegate = delegate;
+    }
+    return self;
+}
+
+#pragma mark Install
+
+- (void)install {
+    if (self.ballWindow) {
+        return;
+    }
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self install];
+        });
+        return;
+    }
+
+    UIWindowScene *scene = nil;
+    for (UIScene *candidate in [UIApplication sharedApplication].connectedScenes) {
+        if (![candidate isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        if (candidate.activationState == UISceneActivationStateForegroundActive) {
+            scene = (UIWindowScene *)candidate;
+            break;
+        }
+        if (!scene) {
+            scene = (UIWindowScene *)candidate;
+        }
+    }
+
+    AACOverlayWindow *window = nil;
+    if (scene) {
+        window = [[AACOverlayWindow alloc] initWithWindowScene:scene];
+    } else {
+        window = [[AACOverlayWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+    window.tag = kAACBallWindowTag;
+    window.windowLevel = UIWindowLevelAlert + 1.0;
+    window.backgroundColor = [UIColor clearColor];
+
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    window.rootViewController = root;
+    window.hidden = NO;
+
+    CGRect bounds = window.bounds;
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = [UIScreen mainScreen].bounds;
+    }
+    root.view.frame = bounds;
+    self.ballWindow = window;
+
+    // Floating ball.
+    UIButton *ball = [UIButton buttonWithType:UIButtonTypeCustom];
+    ball.frame = CGRectMake(0, 0, 48, 48);
+    ball.layer.cornerRadius = 24.0;
+    ball.layer.masksToBounds = YES;
+    ball.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.62];
+    ball.layer.borderWidth = 1.0;
+    ball.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
+    [ball setTitle:@"AD" forState:UIControlStateNormal];
+    ball.titleLabel.font = [UIFont boldSystemFontOfSize:13.0];
+    [ball setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    [ball addTarget:self action:@selector(ballTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+    CGFloat savedX = [defaults objectForKey:@"AAC.ball.x"] ? [defaults doubleForKey:@"AAC.ball.x"] : bounds.size.width - 58.0;
+    CGFloat savedY = [defaults objectForKey:@"AAC.ball.y"] ? [defaults doubleForKey:@"AAC.ball.y"] : 150.0;
+    ball.center = [self clampedCenter:CGPointMake(savedX, savedY) inBounds:bounds];
+
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(ballPanned:)];
+    [ball addGestureRecognizer:pan];
+
+    [root.view addSubview:ball];
+    self.ballButton = ball;
+    window.interactiveView = ball;
+
+    // Toast label.
+    UILabel *toast = [[UILabel alloc] initWithFrame:CGRectZero];
+    toast.userInteractionEnabled = NO;
+    toast.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.82];
+    toast.layer.cornerRadius = 10.0;
+    toast.layer.masksToBounds = YES;
+    toast.textColor = [UIColor whiteColor];
+    toast.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    toast.textAlignment = NSTextAlignmentCenter;
+    toast.adjustsFontSizeToFitWidth = YES;
+    toast.minimumScaleFactor = 0.75;
+    toast.numberOfLines = 1;
+    toast.alpha = 0.0;
+    toast.hidden = YES;
+    [root.view addSubview:toast];
+    self.toastLabel = toast;
+}
+
+- (CGPoint)clampedCenter:(CGPoint)center inBounds:(CGRect)bounds {
+    CGFloat half = 24.0;
+    CGFloat minX = half + 4.0;
+    CGFloat maxX = bounds.size.width - half - 4.0;
+    CGFloat minY = half + 24.0;
+    CGFloat maxY = bounds.size.height - half - 24.0;
+    if (maxX < minX) {
+        maxX = minX;
+    }
+    if (maxY < minY) {
+        maxY = minY;
+    }
+    return CGPointMake(MAX(minX, MIN(maxX, center.x)), MAX(minY, MIN(maxY, center.y)));
+}
+
+- (void)ballPanned:(UIPanGestureRecognizer *)recognizer {
+    UIView *rootView = self.ballWindow.rootViewController.view;
+    CGPoint translation = [recognizer translationInView:rootView];
+    if (recognizer.state == UIGestureRecognizerStateBegan) {
+        self.panStartCenter = self.ballButton.center;
+    }
+    CGPoint center = CGPointMake(self.panStartCenter.x + translation.x, self.panStartCenter.y + translation.y);
+    self.ballButton.center = [self clampedCenter:center inBounds:rootView.bounds];
+    if (recognizer.state == UIGestureRecognizerStateEnded || recognizer.state == UIGestureRecognizerStateCancelled) {
+        NSUserDefaults *defaults = [NSUserDefaults standardUserDefaults];
+        [defaults setDouble:self.ballButton.center.x forKey:@"AAC.ball.x"];
+        [defaults setDouble:self.ballButton.center.y forKey:@"AAC.ball.y"];
+        [defaults synchronize];
+    }
+}
+
+- (BOOL)isBusy {
+    if (self.capturing) {
+        return YES;
+    }
+    return self.ballWindow.rootViewController.presentedViewController != nil;
+}
+
+#pragma mark Toast
+
+- (void)showToast:(NSString *)text {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self showToast:text];
+        });
+        return;
+    }
+    if (![self.config boolForKey:@"showToast"] || !self.toastLabel || text.length == 0) {
+        return;
+    }
+    UIView *rootView = self.ballWindow.rootViewController.view;
+    CGRect bounds = rootView.bounds;
+    CGFloat width = MIN(340.0, bounds.size.width - 32.0);
+    self.toastLabel.frame = CGRectMake((bounds.size.width - width) * 0.5, 92.0, width, 34.0);
+    self.toastLabel.text = text;
+    self.toastGeneration++;
+    NSInteger generation = self.toastGeneration;
+    [rootView bringSubviewToFront:self.toastLabel];
+    self.toastLabel.hidden = NO;
+    self.toastLabel.alpha = 0.0;
+    [UIView animateWithDuration:0.18 animations:^{
+        self.toastLabel.alpha = 1.0;
+    }];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        AACOverlay *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.toastGeneration != generation) {
+            return;
+        }
+        [UIView animateWithDuration:0.3 animations:^{
+            strongSelf.toastLabel.alpha = 0.0;
+        } completion:^(BOOL finished) {
+            if (strongSelf.toastGeneration == generation) {
+                strongSelf.toastLabel.hidden = YES;
+            }
+        }];
+    });
+}
+
+#pragma mark Menu
+
+- (void)ballTapped {
+    if (self.isBusy) {
+        return;
+    }
+    UIViewController *root = self.ballWindow.rootViewController;
+    if (!root) {
+        return;
+    }
+    BOOL autoClick = [self.config boolForKey:@"autoClickEnabled"];
+    NSString *message = autoClick ? @"当前：自动点击已开启" : @"当前：观察模式（只记录，不点击）";
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"AdAutoClicker"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"采集目标按钮（教学）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf beginTeach];
+        });
+    }]];
+
+    NSString *toggleTitle = autoClick ? @"切换为观察模式（暂停自动点击）" : @"开启自动点击";
+    [sheet addAction:[UIAlertAction actionWithTitle:toggleTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        AACOverlay *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        BOOL newValue = ![strongSelf.config boolForKey:@"autoClickEnabled"];
+        [strongSelf.config setObject:@(newValue) forKey:@"autoClickEnabled"];
+        AACLogI(@"autoClickEnabled -> %@", newValue ? @"ON" : @"OFF");
+        [strongSelf showToast:newValue ? @"自动点击已开启" : @"已切换为观察模式"];
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"查看日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf showLogs];
+        });
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"分享配置、规则与日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf shareFiles];
+        });
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清空本 App 规则" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf confirmClearRules];
+        });
+    }]];
+
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.ballButton;
+        sheet.popoverPresentationController.sourceRect = self.ballButton.bounds;
+    }
+    [root presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)presentController:(UIViewController *)controller {
+    UIViewController *root = self.ballWindow.rootViewController;
+    if (!root || !controller || root.presentedViewController != nil) {
+        return;
+    }
+    [root presentViewController:controller animated:YES completion:nil];
+}
+
+- (void)showLogs {
+    AACLogViewController *controller = [[AACLogViewController alloc] init];
+    controller.modalPresentationStyle = UIModalPresentationFullScreen;
+    [self presentController:controller];
+}
+
+- (void)shareFiles {
+    NSMutableArray<NSURL *> *items = [NSMutableArray array];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSArray<NSString *> *paths = @[self.config.configPath ?: @"", self.config.rulesPath ?: @"", AACLogTodayPath() ?: @""];
+    for (NSString *path in paths) {
+        if (path.length > 0 && [fm fileExistsAtPath:path]) {
+            [items addObject:[NSURL fileURLWithPath:path]];
+        }
+    }
+    if (items.count == 0) {
+        [self showToast:@"没有可分享的文件"];
+        return;
+    }
+    UIActivityViewController *controller = [[UIActivityViewController alloc] initWithActivityItems:items applicationActivities:nil];
+    if (controller.popoverPresentationController) {
+        controller.popoverPresentationController.sourceView = self.ballButton;
+        controller.popoverPresentationController.sourceRect = self.ballButton.bounds;
+    }
+    [self presentController:controller];
+}
+
+- (void)confirmClearRules {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清空本 App 规则"
+                                                                   message:@"会删除 rules.json 中所有已采集的指纹规则，配置和日志不受影响。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        AACOverlay *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf.delegate overlayDidRequestClearRules:strongSelf];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentController:alert];
+}
+
+#pragma mark Teach mode
+
+- (void)beginTeach {
+    if (self.capturing || !self.ballWindow) {
+        return;
+    }
+    if (!self.teachWindow) {
+        [self buildTeachWindow];
+    }
+    self.capturing = YES;
+    self.previousKeyWindow = [UIApplication sharedApplication].keyWindow;
+    [self layoutTeachWindow];
+    [self.teachWindow makeKeyAndVisible];
+    [self layoutTeachWindow];
+    AACLogI(@"teach mode started");
+}
+
+- (void)buildTeachWindow {
+    UIWindow *window = nil;
+    if (self.ballWindow.windowScene) {
+        window = [[UIWindow alloc] initWithWindowScene:self.ballWindow.windowScene];
+    } else {
+        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+    window.tag = kAACTeachWindowTag;
+    window.windowLevel = UIWindowLevelAlert + 2.0;
+    window.backgroundColor = [UIColor clearColor];
+
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    window.rootViewController = root;
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(teachTapped:)];
+    tap.delegate = self;
+    [root.view addGestureRecognizer:tap];
+
+    UIView *banner = [[UIView alloc] initWithFrame:CGRectZero];
+    banner.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.84];
+    banner.layer.cornerRadius = 12.0;
+    banner.userInteractionEnabled = YES;
+
+    UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
+    label.text = @"教学：点击广告上的关闭 / 跳过按钮";
+    label.textColor = [UIColor whiteColor];
+    label.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
+    label.adjustsFontSizeToFitWidth = YES;
+    label.minimumScaleFactor = 0.8;
+
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    [cancel setTitleColor:[UIColor colorWithRed:1.0 green:0.56 blue:0.5 alpha:1.0] forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [cancel addTarget:self action:@selector(cancelTeach) forControlEvents:UIControlEventTouchUpInside];
+
+    [banner addSubview:label];
+    [banner addSubview:cancel];
+    [root.view addSubview:banner];
+
+    self.teachWindow = window;
+    self.teachRootController = root;
+    self.teachBanner = banner;
+    self.teachLabel = label;
+    self.teachCancelButton = cancel;
+}
+
+- (void)layoutTeachWindow {
+    if (!self.teachWindow || !self.teachRootController) {
+        return;
+    }
+    CGRect bounds = self.teachWindow.bounds;
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = [UIScreen mainScreen].bounds;
+    }
+    self.teachRootController.view.frame = bounds;
+    self.teachBanner.frame = CGRectMake(12.0, 58.0, bounds.size.width - 24.0, 46.0);
+    CGFloat bannerWidth = self.teachBanner.bounds.size.width;
+    self.teachLabel.frame = CGRectMake(12.0, 0.0, bannerWidth - 12.0 - 64.0, 46.0);
+    self.teachCancelButton.frame = CGRectMake(bannerWidth - 64.0, 6.0, 56.0, 34.0);
+}
+
+- (void)cancelTeach {
+    if (!self.capturing) {
+        return;
+    }
+    self.capturing = NO;
+    self.teachWindow.hidden = YES;
+    UIWindow *restore = self.previousKeyWindow ?: AACFrontmostAppWindow();
+    if (restore) {
+        [restore makeKeyAndVisible];
+    }
+    AACLogI(@"teach mode cancelled");
+    [self showToast:@"已取消采集"];
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    if ([touch.view isKindOfClass:[UIControl class]]) {
+        return NO;
+    }
+    if (self.teachBanner && [touch.view isDescendantOfView:self.teachBanner]) {
+        return NO;
+    }
+    return YES;
+}
+
+- (void)teachTapped:(UITapGestureRecognizer *)recognizer {
+    if (!self.capturing || !self.teachWindow) {
+        return;
+    }
+    CGPoint pointInTeachWindow = [recognizer locationInView:self.teachWindow];
+    UIWindow *targetWindow = AACFrontmostAppWindow();
+    UIWindow *teachWindow = self.teachWindow;
+    self.capturing = NO;
+    teachWindow.hidden = YES;
+
+    if (!targetWindow) {
+        if (self.previousKeyWindow) {
+            [self.previousKeyWindow makeKeyAndVisible];
+        }
+        [self showToast:@"未找到目标窗口，请重试"];
+        return;
+    }
+
+    CGPoint point = [targetWindow convertPoint:pointInTeachWindow fromWindow:teachWindow];
+    [targetWindow makeKeyAndVisible];
+
+    UIView *hitView = [targetWindow hitTest:point withEvent:nil];
+    if (!hitView) {
+        [self showToast:@"未命中控件，请重试"];
+        return;
+    }
+    UIView *control = AACFindClickableAncestor(hitView) ?: hitView;
+    NSMutableDictionary *rule = [self buildRuleForView:control window:targetWindow];
+    AACLogI(@"teach captured: class=%@ text=%@ ancestors=%@ frame=%@",
+            rule[@"controlClass"], rule[@"rawText"], rule[@"ancestors"], rule[@"relFrame"]);
+    [self confirmRule:rule];
+}
+
+- (NSMutableDictionary *)buildRuleForView:(UIView *)view window:(UIWindow *)window {
+    NSString *rawText = AACExtractText(view);
+    NSString *normText = AACNormalizeText(rawText);
+    NSString *name = rawText.length > 0 ? rawText : NSStringFromClass([view class]);
+    if (name.length > 24) {
+        name = [name substringToIndex:24];
+    }
+    CGRect relativeFrame = AACRelativeFrame(view, window);
+    NSArray<NSString *> *ancestors = AACAncestorClasses(view);
+    if (ancestors.count > 8) {
+        ancestors = [ancestors subarrayWithRange:NSMakeRange(0, 8)];
+    }
+
+    NSMutableDictionary *rule = [NSMutableDictionary dictionary];
+    rule[@"name"] = name ?: @"规则";
+    rule[@"controlClass"] = NSStringFromClass([view class]) ?: @"";
+    rule[@"rawText"] = rawText ?: @"";
+    rule[@"textNorm"] = normText ?: @"";
+    rule[@"a11yId"] = view.accessibilityIdentifier ?: @"";
+    rule[@"ancestors"] = ancestors ?: @[];
+    rule[@"vcClass"] = AACViewControllerClassForView(view) ?: @"";
+    rule[@"relFrame"] = @[@(relativeFrame.origin.x), @(relativeFrame.origin.y),
+                          @(relativeFrame.size.width), @(relativeFrame.size.height)];
+    rule[@"enabled"] = @YES;
+    rule[@"hits"] = @0;
+    rule[@"fails"] = @0;
+    rule[@"createdAt"] = @([[NSDate date] timeIntervalSince1970]);
+    return rule;
+}
+
+- (void)confirmRule:(NSMutableDictionary *)rule {
+    NSArray *ancestors = rule[@"ancestors"];
+    NSString *ancestorText = @"";
+    if ([ancestors isKindOfClass:[NSArray class]] && ancestors.count > 0) {
+        NSArray *prefix = ancestors.count > 3 ? [ancestors subarrayWithRange:NSMakeRange(0, 3)] : ancestors;
+        ancestorText = [prefix componentsJoinedByString:@" → "];
+    }
+    NSString *text = rule[@"rawText"];
+    NSString *message = [NSString stringWithFormat:@"控件：%@\n文本：%@\n父级：%@",
+                         rule[@"controlClass"] ?: @"",
+                         [text isKindOfClass:[NSString class]] && text.length > 0 ? text : @"（无文本，仅按类名/位置匹配）",
+                         ancestorText.length > 0 ? ancestorText : @"（无）"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"保存自动点击规则？"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存并启用自动点击" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        AACOverlay *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf.delegate overlay:strongSelf didCaptureRule:rule];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentController:alert];
+}
+
+@end
