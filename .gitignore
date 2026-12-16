@@ -5,3 +5,5 @@ dist/
 xcuserdata/
 *.xcworkspace/
 *.xcodeproj/
+
+.workbuddy/

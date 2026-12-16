@@ -16,5 +16,8 @@
 /// YES while teaching or while one of our own panels is presented.
 - (BOOL)isBusy;
 - (void)showToast:(NSString *)text;
+/// Raises the floating-ball / teach windows above every visible app window
+/// (some splash-ad SDKs use their own UIWindow at UIWindowLevelAlert + N).
+- (void)ensureOnTop;
 
 @end

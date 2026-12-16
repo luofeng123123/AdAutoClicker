@@ -5,6 +5,14 @@
 
 static const NSInteger kAACBallWindowTag = 0x41414301;
 static const NSInteger kAACTeachWindowTag = 0x41414302;
+// Start well above UIWindowLevelAlert: many splash-ad SDKs put their ad in a
+// separate UIWindow at UIWindowLevelAlert + 1 ... + N, which used to cover the ball.
+// UIWindowLevelAlert is an extern const (not usable in a static initializer), so use literals:
+// UIWindowLevelNormal = 0, StatusBar = 1000, Alert = 2000.
+static const CGFloat kAACBaseBallLevel = 3000.0;
+static const CGFloat kAACBaseTeachLevel = 3100.0;
+// Ignore UIKit-internal windows with absurd levels (e.g. keyboard/text-effects) when measuring.
+static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
 
 #pragma mark - Overlay window (pass-through except the floating button)
 
@@ -136,7 +144,7 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
         window = [[AACOverlayWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     }
     window.tag = kAACBallWindowTag;
-    window.windowLevel = UIWindowLevelAlert + 1.0;
+    window.windowLevel = kAACBaseBallLevel;
     window.backgroundColor = [UIColor clearColor];
 
     UIViewController *root = [[UIViewController alloc] init];
@@ -192,6 +200,53 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
     toast.hidden = YES;
     [root.view addSubview:toast];
     self.toastLabel = toast;
+    [self ensureOnTop];
+}
+
+- (void)ensureOnTop {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self ensureOnTop];
+        });
+        return;
+    }
+    if (!self.ballWindow) {
+        return;
+    }
+
+    CGFloat maxAppLevel = UIWindowLevelAlert;
+    for (UIWindow *window in [UIApplication sharedApplication].windows) {
+        if (!window || window.hidden || window.alpha < 0.05) {
+            continue;
+        }
+        if (window == self.ballWindow || window == self.teachWindow) {
+            continue;
+        }
+        if (window.tag == kAACBallWindowTag || window.tag == kAACTeachWindowTag) {
+            continue;
+        }
+        if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
+            continue;
+        }
+        if (window.windowLevel > kAACTrackedMaxAppLevel) {
+            continue;
+        }
+        if (window.windowLevel > maxAppLevel) {
+            maxAppLevel = window.windowLevel;
+        }
+    }
+
+    CGFloat ballLevel = MAX(kAACBaseBallLevel, maxAppLevel + 100.0);
+    if (fabs(self.ballWindow.windowLevel - ballLevel) > 0.5) {
+        self.ballWindow.windowLevel = ballLevel;
+        AACLogI(@"overlay level raised to %.0f (top app window %.0f)", ballLevel, maxAppLevel);
+    }
+    if (self.teachWindow) {
+        CGFloat teachLevel = ballLevel + 100.0;
+        if (fabs(self.teachWindow.windowLevel - teachLevel) > 0.5) {
+            self.teachWindow.windowLevel = teachLevel;
+        }
+    }
 }
 
 - (UIWindowScene *)currentWindowScene {
@@ -427,6 +482,7 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
     }
     self.capturing = YES;
     self.previousKeyWindow = [UIApplication sharedApplication].keyWindow;
+    [self ensureOnTop];
     [self layoutTeachWindow];
     [self.teachWindow makeKeyAndVisible];
     [self layoutTeachWindow];
@@ -441,7 +497,7 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
         window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
     }
     window.tag = kAACTeachWindowTag;
-    window.windowLevel = UIWindowLevelAlert + 2.0;
+    window.windowLevel = kAACBaseTeachLevel;
     window.backgroundColor = [UIColor clearColor];
 
     UIViewController *root = [[UIViewController alloc] init];
@@ -506,6 +562,7 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
     if (restore) {
         [restore makeKeyAndVisible];
     }
+    [self ensureOnTop];
     AACLogI(@"teach mode cancelled");
     [self showToast:@"已取消采集"];
 }
@@ -540,6 +597,7 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
 
     CGPoint point = [targetWindow convertPoint:pointInTeachWindow fromWindow:teachWindow];
     [targetWindow makeKeyAndVisible];
+    [self ensureOnTop];
 
     UIView *hitView = [targetWindow hitTest:point withEvent:nil];
     if (!hitView) {

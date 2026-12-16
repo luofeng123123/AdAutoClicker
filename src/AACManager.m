@@ -107,6 +107,7 @@
     [center addObserver:self selector:@selector(appDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
     [center addObserver:self selector:@selector(appWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
     [center addObserver:self selector:@selector(appDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [center addObserver:self selector:@selector(windowDidBecomeVisible:) name:UIWindowDidBecomeVisibleNotification object:nil];
 
     NSTimeInterval interval = MAX(0.1, [self.config doubleForKey:@"scanIntervalMs"] / 1000.0);
     self.timer = [NSTimer timerWithTimeInterval:interval target:self selector:@selector(tick) userInfo:nil repeats:YES];
@@ -164,6 +165,17 @@
     [self resetPending];
 }
 
+- (void)windowDidBecomeVisible:(NSNotification *)notification {
+    // A splash-ad SDK may create its own high-level window at any time; re-raise immediately.
+    if ([NSThread isMainThread]) {
+        [self.overlay ensureOnTop];
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self.overlay ensureOnTop];
+        });
+    }
+}
+
 #pragma mark - Scanning / clicking
 
 - (void)resetPending {
@@ -210,6 +222,7 @@
     if (![self.config boolForKey:@"enabled"]) {
         return;
     }
+    [self.overlay ensureOnTop];
     UIApplication *app = [UIApplication sharedApplication];
     if (app.applicationState != UIApplicationStateActive) {
         return;
