@@ -12,7 +12,9 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 - 教学采集（v0.1.5+）：在点击位置对所有 App 窗口自上而下做 hitTest，跳过系统窗口（旧版会误把 `UITextEffectsWindow` 当目标，采出整屏 `UIWindow` 的废规则）；拒绝把 `UIWindow`/窗口根视图/整屏空白当成按钮，点偏时提示“这里不是按钮，请点在跳过/关闭按钮上重试”；加载 `rules.json` 时自动丢弃 `controlClass` 为 `UIWindow` 的旧废规则并记日志
 - 自动识别广告层（v0.1.6+）：每个窗口扫描时统计“广告层”信号——广告 SDK 类名/“广告”标识/CTA 文案（立即下载、了解更多、install now…）/跳过文案/倒计时（“跳过 3”“3s”“3秒后跳过”）/高层级窗口；命中即认定该窗口为广告层，主窗口内用 presented VC 时只把弹出的全屏 VC 当作广告层
 - 评分信号：目标文本（+3）、精确目标（+1）、倒计时文本（+2）、广告 SDK 类名关键词（+3）、高层级独立窗口（+1）、广告层（+3）、角落（+1，右上/右下/左下）、小按钮（+1，面积 ≤ 屏 6%）、已采集规则（+5，类名 + 父级类名链 + VC 类 + 文本匹配后不要求固定坐标）；文本提取覆盖 `UIButton` 的 `currentTitle`、`titleLabel`、attributedTitle 以及 iOS 15+ 的 `configuration.title`
-- 纯图片跳过按钮（无任何文字）：在已认定广告层内，按钮尺寸（≥16pt）、位于右上/右下/左下角、面积小的可交互控件自动达到阈值（3+1+1=5）被点击；左上角不加成以免误点 App 返回键；滚动容器内不参与，可通过 `detectImageOnlyButtons=false` 关闭
+- 纯图片跳过按钮（无任何文字）：在已认定广告层内，按钮尺寸（≥16pt）、位于右上/右下/左下角、面积小的可交互控件自动达到阈值（3+1+1=5）被点击；自带其他文字的视图（如底部“隐私政策”链接）不加结构分；左上角不加成以免误点 App 返回键；滚动容器内不参与，可通过 `detectImageOnlyButtons=false` 关闭
+- 广告层内的自定义跳过控件（v0.1.6+）：广告层内除 `UIControl`/手势视图外，普通 `UIView`（可交互）以及文本命中“跳过/关闭”的 `UILabel` 也参与打分，配合 TouchSynth 点击其中心（优量汇 GDT 开屏的“跳过”就属于这种非 `UIControl` 视图）；面积超过窗口 30% 的视图扣 8 分并记“整屏容器”，避免点到广告根容器中心（CTA）
+- 非 `UIControl` 候选点击兜底：无 TouchSynth 时，会尝试候选按钮尺寸（≤窗口 20%）的可点击祖先执行控件事件/手势，不会向上爬到整屏滑动容器
 - 满屏乱跑的跳过按钮：候选身份不含坐标与倒计时数字（`跳过 3` / `跳过` 视为同一候选）；按钮被移动、重建或改文字只切换跟踪的最新视图，不重置稳定计时；点击后 0.9s 校验时若同身份候选仍存在则判为失败（避免按钮重建造成“假成功”）
 - 高风险词一票否决（支付/购买/开通/订阅/下载/安装/允许/同意/授权/登录/领取/抽奖及英文对应词）
 - 防误触：默认观察模式；App 在前台才扫描；用户最近 1.5s 有触摸不点击；控件需稳定可见 0.25s 后再随机等待 0–1.2s 才点击；点击冷却 2s 并按 ±40% 随机波动；每分钟最多 6 次；滚动容器内不参与结构加成；点击后 0.9s 校验控件/广告层是否消失
@@ -144,7 +146,7 @@ bash scripts/build.sh
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `touchsynth`）、`TouchSynth diagnostics`、`would-click` / `candidate`、`pending`、`CLICK method=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify FAILED`、`rule saved`、`rule disabled after N consecutive failures`。
+- 常用事件：`started`（含 `clickMode` / `touchsynth`）、`hint: TouchSynth is NOT loaded`、`TouchSynth diagnostics`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=...`、`TouchSynth tap dispatched` / `TouchSynth tap did not finish`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify FAILED`、`rule saved`、`rule failed N times in a row`。
 
 ## 兼容性与限制
 
@@ -162,7 +164,7 @@ bash scripts/build.sh
 | 开屏广告出现时看不到悬浮球 | 使用 v0.1.1 及以上版本：悬浮球会按当前最高 App 窗口动态置顶；日志中应出现 `overlay level raised to ...`。若广告窗口层级异常（> 1,000,000）可反馈日志 |
 | 启动后没有悬浮球 | 看 TrollFools 是否注入成功；看沙盒 `Documents/AdAutoClicker/logs` 是否有 `started`；系统 App 需把 `allowSystemApps` 改为 true 并重启 App |
 | 日志有 `would-click` 但没点 | 正常，当前是观察模式；点悬浮球开启自动点击，或保存规则时会自动开启 |
-| 自动点击不触发 / 找不到跳过按钮 | 先看日志里的 `candidate`：分数是否 ≥ `scoreThreshold`，是否命中 `riskyWords`，是否在 `ScrollView` 内；再看 `no candidate; windows: ...` 每 2 秒一条的窗口上下文：`adLayer=0` 表示广告层信号不足（`cta/mark/class/skip/countdown` 全 0），说明该界面没有可读文本/类名/倒计时（常见于 WebView、Flutter/Unity 自绘、纯图形按钮），把这几行日志发给开发者补识别；`adLayer=1` 但无候选则看是否按钮小于 16pt、位于左上角或不在可交互控件上 |
+| 自动点击不触发 / 找不到跳过按钮 | 先看 `started` 行 `touchsynth=YES/NO`：`NO` 说明 `libTouchSynth.dylib` 没注入，非 `UIControl` 的跳过控件（如优量汇开屏）会一直 `click not dispatched`。再看日志里的 `top candidates`（每 2 秒前 3 名，含低分候选）：目标按钮是否存在、分数差多少、是否被记了 `整屏容器`；没有候选则看 `no candidate; windows: ...` 的 `adLayer=0`（广告层信号不足，常见于 WebView、Flutter/Unity 自绘，把这几行日志发给开发者） |
 | 自动点击不触发 | 看候选分数是否 ≥ `scoreThreshold`；看是否命中 `riskyWords`；看是否在 `ScrollView` 内被扣分；调低阈值或改用教学采集 |
 | 跳过按钮满屏乱跑不触发 | 确认使用 v0.1.2+；日志里规则命中应带 `位置已变`，或出现 `pending view changed (moving/re-created)`；若按钮没有可识别文本（纯图片/手势），需开启 `enableGestureFallback` 并重新采集 |
 | 点击后 `verify FAILED` | 目标按钮可能只响应触摸事件或有别的关闭逻辑；`verify: same candidate still present after click` 表示按钮被重建/还在，属失败重试；查看 `CLICK` 的类名/文本是否点对，必要时删除规则重新采集 |

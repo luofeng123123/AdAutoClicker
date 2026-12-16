@@ -81,6 +81,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
 @property (nonatomic, assign) NSTimeInterval chainPauseUntil;
 @property (nonatomic, strong) NSMutableArray<NSNumber *> *clickTimes;
 @property (nonatomic, assign) NSTimeInterval lastNoCandidateLogTime;
+@property (nonatomic, assign) NSTimeInterval lastTopCandidatesLogTime;
 
 @property (nonatomic, copy) NSString *pendingKey;
 @property (nonatomic, weak) UIView *pendingView;
@@ -174,6 +175,11 @@ static UIView *AACTopLevelContainer(UIView *view) {
             touchSynthReady ? @"YES" : @"NO",
             [self.config boolForKey:@"enableGestureFallback"] ? @"YES" : @"NO",
             [self.config boolForKey:@"detectImageOnlyButtons"] ? @"YES" : @"NO");
+    if (!touchSynthReady) {
+        AACLogI(@"hint: TouchSynth is NOT loaded; inject libTouchSynth.dylib together with "
+                @"AdAutoClicker.dylib in TrollFools to enable real-touch clicks "
+                @"(non-UIControl skip views such as GDT splash can only be tapped with TouchSynth)");
+    }
     [AACClicker logTouchSynthDiagnostics];
 
     if ([self.config boolForKey:@"showLaunchToast"]) {
@@ -275,6 +281,30 @@ static UIView *AACTopLevelContainer(UIView *view) {
             [ruleName isKindOfClass:[NSString class]] && [ruleName length] > 0 ? ruleName : @"-");
 }
 
+- (void)logTopCandidates:(NSArray<AACMatch *> *)matches {
+    if (matches.count == 0) {
+        return;
+    }
+    NSTimeInterval now = CACurrentMediaTime();
+    NSTimeInterval logInterval = MAX(0.5, [self.config doubleForKey:@"observeLogInterval"]);
+    if ((now - self.lastTopCandidatesLogTime) < logInterval) {
+        return;
+    }
+    self.lastTopCandidatesLogTime = now;
+    NSMutableArray<NSString *> *parts = [NSMutableArray array];
+    NSInteger limit = MIN((NSInteger)3, (NSInteger)matches.count);
+    for (NSInteger i = 0; i < limit; i++) {
+        AACMatch *match = matches[(NSUInteger)i];
+        [parts addObject:[NSString stringWithFormat:@"%.1f %@ text=%@ frame=%@ reason=%@",
+                          match.score,
+                          NSStringFromClass([match.view class]),
+                          AACExtractText(match.view),
+                          NSStringFromCGRect(AACRelativeFrame(match.view, match.view.window)),
+                          match.reason]];
+    }
+    AACLogD(@"top candidates: %@", [parts componentsJoinedByString:@" | "]);
+}
+
 - (void)tick {
     if (![self.config boolForKey:@"enabled"]) {
         return;
@@ -300,6 +330,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
         }
     }
     [self logCandidate:best];
+    [self logTopCandidates:matches];
     if (!best) {
         [self resetPending];
         NSTimeInterval contextInterval = MAX(1.0, [self.config doubleForKey:@"observeLogInterval"]);

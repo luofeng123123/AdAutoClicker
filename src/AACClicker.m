@@ -1,5 +1,6 @@
 #import "AACClicker.h"
 #import "AACLogger.h"
+#import "AACUtil.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 
@@ -36,6 +37,31 @@
             return @"touchsynth";
         }
         AACLogE(@"TouchSynth tap could not be dispatched, falling back to control events");
+    }
+
+    // Non-control candidate (e.g. a "跳过" UILabel or a custom skip view without gestures): try the
+    // nearest clickable ancestor, but only when that ancestor is button-sized. Never climb to a
+    // full-screen swipe container, which would click the ad centre / CTA instead of skipping.
+    if (!isControl && !(view.gestureRecognizers.count > 0 && allowGestureFallback)) {
+        UIView *ancestor = AACFindClickableAncestor(view);
+        if (ancestor && ancestor != view && ancestor.window) {
+            CGRect ancestorFrame = [ancestor convertRect:ancestor.bounds toView:ancestor.window];
+            CGFloat windowArea = ancestor.window.bounds.size.width * ancestor.window.bounds.size.height;
+            CGFloat ancestorArea = ancestorFrame.size.width * ancestorFrame.size.height;
+            BOOL buttonSized = (windowArea > 0.0 && ancestorArea > 0.0 && (ancestorArea / windowArea) <= 0.20);
+            if (buttonSized && [ancestor isKindOfClass:[UIControl class]]) {
+                UIControl *ancestorControl = (UIControl *)ancestor;
+                if (ancestorControl.enabled && ancestorControl.userInteractionEnabled) {
+                    [ancestorControl sendActionsForControlEvents:UIControlEventTouchDown];
+                    [ancestorControl sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    AACLogI(@"clicked button-sized ancestor %@ for %@",
+                            NSStringFromClass([ancestor class]), NSStringFromClass([view class]));
+                    return @"control";
+                }
+            } else if (buttonSized && allowGestureFallback && [self invokeTapGestureOnView:ancestor]) {
+                return @"gesture";
+            }
+        }
     }
 
     if (isControl) {

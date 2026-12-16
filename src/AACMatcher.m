@@ -208,8 +208,10 @@ static BOOL AACHasCountdown(NSString *normalized) {
         [reasons addObject:@"广告层"];
     }
     // Image-only skip/close buttons: no text to match, so rely on the ad layer being recognised
-    // plus a button-sized interactive view sitting in a skip zone near a screen corner.
-    if (adContext.isAdLayer && inAdFocus && [config boolForKey:@"detectImageOnlyButtons"] && !inScrollView && buttonSized) {
+    // plus a button-sized interactive view sitting in a skip zone near a screen corner. Views that
+    // DO carry unrelated text (e.g. "隐私政策" links in bottom corners) get no structural bonus.
+    if (adContext.isAdLayer && inAdFocus && [config boolForKey:@"detectImageOnlyButtons"] && !inScrollView
+        && buttonSized && normText.length == 0) {
         if (structuralCorner) {
             score += 1.0;
             [reasons addObject:@"角落"];
@@ -218,6 +220,12 @@ static BOOL AACHasCountdown(NSString *normalized) {
             score += 1.0;
             [reasons addObject:@"小按钮"];
         }
+    }
+    // A view covering a large part of the window is an ad container (e.g. GDTDLRootView), never a
+    // skip/close button: clicking its centre would hit the CTA. Strongly penalise such containers.
+    if (relArea > 0.30) {
+        score -= 8.0;
+        [reasons addObject:@"整屏容器"];
     }
 
     // Taught rules: class + ancestor chain + VC + text + relative frame.
