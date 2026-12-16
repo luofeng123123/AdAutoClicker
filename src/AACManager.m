@@ -39,6 +39,7 @@
 @property (nonatomic, copy) NSString *pendingKey;
 @property (nonatomic, weak) UIView *pendingView;
 @property (nonatomic, assign) NSTimeInterval pendingSince;
+@property (nonatomic, assign) NSTimeInterval pendingJitter;
 
 @property (nonatomic, copy) NSString *lastCandidateKey;
 @property (nonatomic, assign) NSTimeInterval lastCandidateLogTime;
@@ -114,11 +115,19 @@
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
 
     NSString *version = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
-    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f mode=%@",
+    BOOL touchSynthReady = [AACClicker isTouchSynthAvailable];
+    NSString *clickMode = [self.config stringForKey:@"clickMode"];
+    if (clickMode.length == 0) {
+        clickMode = @"auto";
+    }
+    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ touchsynth=%@ gestureFallback=%@",
             bundleId, version,
             [self.config boolForKey:@"autoClickEnabled"] ? @"ON" : @"OBSERVE",
             [self.config doubleForKey:@"scoreThreshold"],
-            [self.config boolForKey:@"enableGestureFallback"] ? @"gesture-fallback" : @"control-only");
+            clickMode,
+            touchSynthReady ? @"YES" : @"NO",
+            [self.config boolForKey:@"enableGestureFallback"] ? @"YES" : @"NO");
+    [AACClicker logTouchSynthDiagnostics];
 
     if ([self.config boolForKey:@"showLaunchToast"]) {
         __weak typeof(self) weakSelf = self;
@@ -182,6 +191,7 @@
     self.pendingKey = nil;
     self.pendingView = nil;
     self.pendingSince = 0.0;
+    self.pendingJitter = 0.0;
 }
 
 - (void)pruneClickTimes:(NSTimeInterval)now {
@@ -265,7 +275,11 @@
         self.pendingKey = best.key;
         self.pendingView = best.view;
         self.pendingSince = now;
-        AACLogD(@"pending score=%.1f %@ (%@)", best.score, best.key, best.reason);
+        // Random extra wait before tapping (0 .. clickDelayJitterMs): breaks the fixed
+        // "ad appears -> click at exactly N ms" timing pattern that anti-bot SDKs look for.
+        NSInteger jitterMs = MAX(0, [self.config integerForKey:@"clickDelayJitterMs"]);
+        self.pendingJitter = jitterMs > 0 ? (NSTimeInterval)arc4random_uniform((uint32_t)jitterMs + 1) / 1000.0 : 0.0;
+        AACLogD(@"pending score=%.1f %@ (%@) jitter=%.0fms", best.score, best.key, best.reason, self.pendingJitter * 1000.0);
         return;
     }
     if (self.pendingView != best.view) {
@@ -274,7 +288,7 @@
         self.pendingView = best.view;
         AACLogD(@"pending view changed (moving/re-created): %@", best.key);
     }
-    if ((now - self.pendingSince) < [self.config doubleForKey:@"stableDuration"]) {
+    if ((now - self.pendingSince) < ([self.config doubleForKey:@"stableDuration"] + self.pendingJitter)) {
         return;
     }
     if (![self.config boolForKey:@"autoClickEnabled"]) {
@@ -293,8 +307,16 @@
     [self resetPending];
 
     BOOL allowGesture = [self.config boolForKey:@"enableGestureFallback"];
-    if (![AACClicker clickView:view allowGestureFallback:allowGesture]) {
-        AACLogE(@"click not dispatched: %@", clickKey);
+    NSString *clickMode = [self.config stringForKey:@"clickMode"];
+    if (clickMode.length == 0) {
+        clickMode = @"auto";
+    }
+    NSString *mechanism = [AACClicker performClickOnView:view
+                                    allowGestureFallback:allowGesture
+                                                clickMode:clickMode];
+    if (mechanism.length == 0) {
+        AACLogE(@"click not dispatched: %@ (clickMode=%@ touchsynth=%@)",
+                clickKey, clickMode, [AACClicker isTouchSynthAvailable] ? @"YES" : @"NO");
         if (rule) {
             [self markRuleFailure:rule];
         }
@@ -304,8 +326,8 @@
     self.lastClickTime = now;
     [self.clickTimes addObject:@(now)];
     [self pruneClickTimes:now];
-    AACLogI(@"CLICK score=%.1f rule=%@ cls=%@ text=%@ frame=%@",
-            clickScore, rule[@"name"] ?: @"-", clickClass, clickText, NSStringFromCGRect(clickFrame));
+    AACLogI(@"CLICK method=%@ score=%.1f rule=%@ cls=%@ text=%@ frame=%@",
+            mechanism, clickScore, rule[@"name"] ?: @"-", clickClass, clickText, NSStringFromCGRect(clickFrame));
 
     __weak typeof(self) weakSelf = self;
     __weak UIView *weakView = view;
@@ -345,6 +367,13 @@
             [strongSelf.overlay showToast:@"已自动点击"];
         } else {
             AACLogE(@"verify FAILED: control still visible (%@)", clickKey);
+            if ([mechanism isEqualToString:@"control"] && ![AACClicker isTouchSynthAvailable]) {
+                // Typical symptom of anti-automation: the ad SDK ignores/fakes a synthetic control event
+                // and pops another ad layer. A real UITouch chain (TouchSynth) is needed for those apps.
+                AACLogE(@"hint: click was sent as a bare UIControl event (no TouchSynth loaded); "
+                        @"install libTouchSynth.dylib and inject it together with AdAutoClicker.dylib "
+                        @"to use a real touch event chain");
+            }
             if (rule) {
                 [strongSelf markRuleFailure:rule];
             }

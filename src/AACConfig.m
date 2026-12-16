@@ -45,12 +45,17 @@
         @"showLaunchToast": @YES,
         @"allowSystemApps": @NO,
         @"enableGestureFallback": @NO,
+        // "auto": use TouchSynth real touches when libTouchSynth.dylib is loaded, else control events.
+        // "touchsynth": same as auto. "control": always send UIControl events (legacy, easier to detect).
+        @"clickMode": @"auto",
         // When a taught rule's text matches, ignore its saved position (roaming skip buttons).
         @"positionFreeRuleMatch": @YES,
 
         @"scoreThreshold": @5,
         @"scanIntervalMs": @250,
         @"stableDuration": @0.25,
+        // Extra random 0..N ms wait after the candidate becomes stable, so the tap timing is not constant.
+        @"clickDelayJitterMs": @350,
         @"userTouchQuiet": @1.5,
         @"clickCooldown": @2.0,
         @"verifyDelay": @0.9,

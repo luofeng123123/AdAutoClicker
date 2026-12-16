@@ -1,24 +1,164 @@
 #import "AACClicker.h"
+#import "AACLogger.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
 
 @implementation AACClicker
 
-+ (BOOL)clickView:(UIView *)view allowGestureFallback:(BOOL)allowGestureFallback {
-    if (!view || ![NSThread isMainThread]) {
++ (BOOL)isTouchSynthAvailable {
+    Class synthClass = NSClassFromString(@"TSTouchSynthesizer");
+    if (!synthClass) {
         return NO;
     }
-    if ([view isKindOfClass:[UIControl class]]) {
-        UIControl *control = (UIControl *)view;
-        if (!control.enabled || !control.userInteractionEnabled || control.hidden || control.alpha < 0.02 || control.window == nil) {
-            return NO;
-        }
-        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
-        return YES;
-    }
-    if (!allowGestureFallback) {
-        return NO;
-    }
-    return [self invokeTapGestureOnView:view];
+    return [synthClass respondsToSelector:NSSelectorFromString(@"sharedSynthesizer")];
 }
+
++ (NSString *)performClickOnView:(UIView *)view
+           allowGestureFallback:(BOOL)allowGestureFallback
+                       clickMode:(NSString *)clickMode {
+    if (!view || ![NSThread isMainThread]) {
+        return @"";
+    }
+    if (!view.window || view.hidden || view.alpha < 0.02) {
+        return @"";
+    }
+    BOOL isControl = [view isKindOfClass:[UIControl class]];
+    if (isControl) {
+        UIControl *control = (UIControl *)view;
+        if (!control.enabled || !control.userInteractionEnabled) {
+            return @"";
+        }
+    } else if (!allowGestureFallback) {
+        return @"";
+    }
+
+    NSString *mode = [clickMode lowercaseString] ?: @"";
+    BOOL wantsTouchSynth = [mode isEqualToString:@"touchsynth"] || [mode isEqualToString:@"auto"];
+    if (wantsTouchSynth && [self isTouchSynthAvailable]) {
+        if ([self tapWithTouchSynthOnView:view]) {
+            return @"touchsynth";
+        }
+        AACLogE(@"TouchSynth tap could not be dispatched, falling back to control events");
+    }
+
+    if (isControl) {
+        UIControl *control = (UIControl *)view;
+        // Full down/up sequence is friendlier to SDKs that listen for touch-down tracking than a bare touch-up.
+        [control sendActionsForControlEvents:UIControlEventTouchDown];
+        [control sendActionsForControlEvents:UIControlEventTouchUpInside];
+        return @"control";
+    }
+    if ([self invokeTapGestureOnView:view]) {
+        return @"gesture";
+    }
+    return @"";
+}
+
+#pragma mark - TouchSynth (optional external libTouchSynth.dylib)
+
+/// Calls TSTouchSynthesizer.sharedSynthesizer through the ObjC runtime (screen coordinates).
+/// Weakly coupled on purpose: no link-time dependency, never bundled or redistributed with this project.
+///
+/// Anti-detection details:
+/// - a human-like press duration (60-150 ms, randomized) instead of an instantaneous tap;
+/// - a small random offset inside the visible part of the control, so repeated clicks are not
+///   pixel-identical to the geometric center.
++ (BOOL)tapWithTouchSynthOnView:(UIView *)view {
+    Class synthClass = NSClassFromString(@"TSTouchSynthesizer");
+    if (!synthClass) {
+        return NO;
+    }
+    SEL sharedSelector = NSSelectorFromString(@"sharedSynthesizer");
+    if (![synthClass respondsToSelector:sharedSelector]) {
+        return NO;
+    }
+    id synthesizer = nil;
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    synthesizer = [(id)synthClass performSelector:sharedSelector];
+#pragma clang diagnostic pop
+    if (!synthesizer) {
+        return NO;
+    }
+    SEL tapSelector = NSSelectorFromString(@"tapAtPoint:");
+    SEL timedTapSelector = NSSelectorFromString(@"tapAtPoint:duration:completion:");
+    BOOL hasTimedTap = [synthesizer respondsToSelector:timedTapSelector];
+    if (!hasTimedTap && ![synthesizer respondsToSelector:tapSelector]) {
+        return NO;
+    }
+
+    UIWindow *window = view.window;
+    if (!window) {
+        return NO;
+    }
+
+    // Pick a point inside the part of the control that is actually visible on screen.
+    CGRect visibleInView = [view convertRect:window.bounds fromView:window];
+    CGRect safeRect = CGRectIntersection(view.bounds, visibleInView);
+    if (CGRectIsEmpty(safeRect) || CGRectIsNull(safeRect)) {
+        safeRect = view.bounds;
+    }
+    CGFloat safeWidth = CGRectGetWidth(safeRect);
+    CGFloat safeHeight = CGRectGetHeight(safeRect);
+    CGFloat padX = MIN(4.0, safeWidth * 0.2);
+    CGFloat padY = MIN(4.0, safeHeight * 0.2);
+    CGFloat jitterX = ((CGFloat)arc4random_uniform(2001) / 1000.0 - 1.0) * MAX(0.0, safeWidth * 0.18);
+    CGFloat jitterY = ((CGFloat)arc4random_uniform(2001) / 1000.0 - 1.0) * MAX(0.0, safeHeight * 0.18);
+    CGPoint pointInView = CGPointMake(CGRectGetMidX(safeRect) + jitterX,
+                                      CGRectGetMidY(safeRect) + jitterY);
+    pointInView.x = MIN(MAX(pointInView.x, CGRectGetMinX(safeRect) + padX), CGRectGetMaxX(safeRect) - padX);
+    pointInView.y = MIN(MAX(pointInView.y, CGRectGetMinY(safeRect) + padY), CGRectGetMaxY(safeRect) - padY);
+    if (safeWidth <= 0.0 || safeHeight <= 0.0) {
+        pointInView = CGPointMake(CGRectGetMidX(view.bounds), CGRectGetMidY(view.bounds));
+    }
+
+    CGPoint windowPoint = [view convertPoint:pointInView toView:window];
+    CGPoint screenPoint = windowPoint;
+    if (@available(iOS 13.0, *)) {
+        screenPoint = [window convertPoint:windowPoint toCoordinateSpace:[UIScreen mainScreen].coordinateSpace];
+    }
+
+    // Randomized press duration: 0.06s - 0.15s, typical of a human thumb tap.
+    NSTimeInterval duration = 0.06 + (NSTimeInterval)arc4random_uniform(91) / 1000.0;
+
+    @try {
+        if (hasTimedTap) {
+            void (*tapFunction)(id, SEL, CGPoint, NSTimeInterval, id) =
+                (void (*)(id, SEL, CGPoint, NSTimeInterval, id))objc_msgSend;
+            tapFunction(synthesizer, timedTapSelector, screenPoint, duration, nil);
+        } else {
+            void (*tapFunction)(id, SEL, CGPoint) = (void (*)(id, SEL, CGPoint))objc_msgSend;
+            tapFunction(synthesizer, tapSelector, screenPoint);
+        }
+    } @catch (NSException *exception) {
+        AACLogE(@"TouchSynth tap exception: %@", exception.reason);
+        return NO;
+    }
+    AACLogI(@"TouchSynth real tap at screen (%.1f, %.1f) duration=%.3fs on %@",
+            screenPoint.x, screenPoint.y, duration, NSStringFromClass([view class]));
+    return YES;
+}
+
+/// Logs whether TouchSynth's private UIKit hooks exist on this iOS build (diagnostics only).
++ (void)logTouchSynthDiagnostics {
+    Class synthClass = NSClassFromString(@"TSTouchSynthesizer");
+    if (!synthClass) {
+        return;
+    }
+    SEL diagSelector = NSSelectorFromString(@"runtimeDiagnostics");
+    if (![synthClass respondsToSelector:diagSelector]) {
+        return;
+    }
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
+    id result = [(id)synthClass performSelector:diagSelector];
+#pragma clang diagnostic pop
+    if ([result isKindOfClass:[NSDictionary class]]) {
+        AACLogI(@"TouchSynth diagnostics: %@", result);
+    }
+}
+
+#pragma mark - Gesture fallback (private mechanism, disabled by default)
 
 /// Optional private-mechanism fallback for plain UIViews that close ads through a tap gesture.
 /// Disabled by default via config.enableGestureFallback.
