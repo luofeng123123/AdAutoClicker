@@ -83,6 +83,7 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, assign) NSInteger toastGeneration;
 @property (nonatomic, assign) CGPoint panStartCenter;
+@property (nonatomic, assign) NSInteger sceneRetryCount;
 
 @property (nonatomic, assign) BOOL capturing;
 @property (nonatomic, strong) UIWindow *teachWindow;
@@ -117,18 +118,15 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
         return;
     }
 
-    UIWindowScene *scene = nil;
-    for (UIScene *candidate in [UIApplication sharedApplication].connectedScenes) {
-        if (![candidate isKindOfClass:[UIWindowScene class]]) {
-            continue;
-        }
-        if (candidate.activationState == UISceneActivationStateForegroundActive) {
-            scene = (UIWindowScene *)candidate;
-            break;
-        }
-        if (!scene) {
-            scene = (UIWindowScene *)candidate;
-        }
+    UIWindowScene *scene = [self currentWindowScene];
+    if (!scene && self.sceneRetryCount < 30) {
+        // The host app may still be connecting its scene during early launch; retry briefly.
+        self.sceneRetryCount++;
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf install];
+        });
+        return;
     }
 
     AACOverlayWindow *window = nil;
@@ -194,6 +192,22 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
     toast.hidden = YES;
     [root.view addSubview:toast];
     self.toastLabel = toast;
+}
+
+- (UIWindowScene *)currentWindowScene {
+    UIWindowScene *fallback = nil;
+    for (UIScene *candidate in [UIApplication sharedApplication].connectedScenes) {
+        if (![candidate isKindOfClass:[UIWindowScene class]]) {
+            continue;
+        }
+        if (candidate.activationState == UISceneActivationStateForegroundActive) {
+            return (UIWindowScene *)candidate;
+        }
+        if (!fallback) {
+            fallback = (UIWindowScene *)candidate;
+        }
+    }
+    return fallback;
 }
 
 - (CGPoint)clampedCenter:(CGPoint)center inBounds:(CGRect)bounds {
@@ -337,12 +351,26 @@ static const NSInteger kAACTeachWindowTag = 0x41414302;
     [root presentViewController:sheet animated:YES completion:nil];
 }
 
-- (void)presentController:(UIViewController *)controller {
+- (void)presentController:(UIViewController *)controller attempt:(NSInteger)attempt {
     UIViewController *root = self.ballWindow.rootViewController;
-    if (!root || !controller || root.presentedViewController != nil) {
+    if (!root || !controller) {
+        return;
+    }
+    if (root.presentedViewController != nil) {
+        if (attempt >= 20) {
+            return;
+        }
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.12 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf presentController:controller attempt:attempt + 1];
+        });
         return;
     }
     [root presentViewController:controller animated:YES completion:nil];
+}
+
+- (void)presentController:(UIViewController *)controller {
+    [self presentController:controller attempt:0];
 }
 
 - (void)showLogs {

@@ -82,7 +82,9 @@ NSString *AACExtractText(UIView *view) {
     };
 
     if ([view isKindOfClass:[UIButton class]]) {
-        add(((UIButton *)view).currentTitle);
+        UIButton *button = (UIButton *)view;
+        add(button.currentTitle);
+        add(button.titleLabel.text);
     }
     if ([view isKindOfClass:[UILabel class]]) {
         add(((UILabel *)view).text);

@@ -295,7 +295,16 @@
         if (!strongSelf) {
             return;
         }
-        BOOL gone = (weakView == nil) || (weakView.window == nil) || weakView.hidden || weakView.alpha < 0.05;
+        UIView *clickedView = weakView;
+        BOOL gone = NO;
+        if (!clickedView || !clickedView.window || clickedView.hidden || clickedView.alpha < 0.05) {
+            gone = YES;
+        } else {
+            CGRect visibleRect = [clickedView convertRect:clickedView.bounds toView:clickedView.window];
+            if (!CGRectIntersectsRect(visibleRect, clickedView.window.bounds)) {
+                gone = YES;
+            }
+        }
         if (gone) {
             AACLogI(@"verify OK: control gone after click (%@)", clickKey);
             if (rule) {
