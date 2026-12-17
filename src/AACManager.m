@@ -8,6 +8,7 @@
 #import "AACOverlay.h"
 #import "AACUtil.h"
 #import "AACOCR.h"
+#import "AACLearning.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -157,6 +158,7 @@ static double AACUnitCoordValue(id value) {
 @property (nonatomic, copy) NSString *ocrTapAttemptNorm;
 @property (nonatomic, assign) NSInteger ocrTapAttempt;
 @property (nonatomic, weak) UIView *ocrTapHitView;
+@property (nonatomic, copy) NSString *ocrLastMethod;
 @end
 
 @implementation AACManager
@@ -995,7 +997,25 @@ static double AACUnitCoordValue(id value) {
         return;
     }
     BOOL preferGesture = [AACClicker preferGestureFeedAtWindowPoint:pointInWindow inWindow:targetWindow];
-    NSInteger attempt = [self.ocrTapAttemptNorm isEqualToString:norm] ? self.ocrTapAttempt : 0;
+    NSInteger attempt = 0;
+    BOOL attemptKnown = (self.ocrTapAttemptNorm.length > 0 && [self.ocrTapAttemptNorm isEqualToString:norm]);
+    if (attemptKnown) {
+        attempt = self.ocrTapAttempt;
+    } else if (preferGesture) {
+        // Learned delivery channel (v0.5.6): start the retry cycle at the channel that dismissed
+        // this OCR target last time (0 = gesture feed, 1 = real touch, 2 = both).
+        NSString *learned = [[AACLearning shared] preferredChannelForSignature:norm];
+        if ([learned isEqualToString:@"realtouch"]) {
+            attempt = 1;
+        } else if ([learned isEqualToString:@"gesture-feed+realtouch"]) {
+            attempt = 2;
+        } else if ([learned isEqualToString:@"gesture-feed"]) {
+            attempt = 0;
+        }
+        if (learned.length > 0) {
+            AACLogI(@"ocr learned channel: %@ -> %@ (start attempt=%ld)", text, learned, (long)attempt);
+        }
+    }
     // Retry cycles between delivery channels when OCR verify says the text is still visible:
     // 0 = gesture feed (RN/WebView-style recognizers), 1 = real touch ([window sendEvent:]),
     // 2 = both (gesture feed then real touch). Apps whose recognizer needs a real event get their chance.
@@ -1024,6 +1044,7 @@ static double AACUnitCoordValue(id value) {
         self.ocrTapAttemptNorm = norm;
         self.ocrTapAttempt = attempt;
     }
+    self.ocrLastMethod = method;
     self.lastClickTime = now;
     [self.clickTimes addObject:@(now)];
     [self pruneClickTimes:now];
@@ -1077,6 +1098,9 @@ static double AACUnitCoordValue(id value) {
         self.ocrTapAttemptNorm = nil;
         self.ocrTapAttempt = 0;
         self.ocrVerifyUntil = 0.0;
+        if (self.ocrLastMethod.length > 0) {
+            [[AACLearning shared] recordSuccessForSignature:norm channel:self.ocrLastMethod];
+        }
         AACLogI(@"ocr verify OK: target view gone after click (%@)%@", text,
                 attempt == 0 ? @"" : @" [retry]");
         [self.overlay showToast:@"已自动点击"];
@@ -1121,6 +1145,9 @@ static double AACUnitCoordValue(id value) {
             NSTimeInterval suppress = MAX(1.0, [strongSelf.config doubleForKey:@"ocrFailureSuppressSeconds"]);
             strongSelf.ocrSuppressNorm = norm;
             strongSelf.ocrSuppressUntil = CACurrentMediaTime() + suppress;
+            if (strongSelf.ocrLastMethod.length > 0) {
+                [[AACLearning shared] recordFailureForSignature:norm channel:strongSelf.ocrLastMethod];
+            }
             AACLogI(@"ocr verify failed: text still visible after click (%@); suppressing %.0fs, next delivery attempt=%ld",
                     text, suppress, (long)strongSelf.ocrTapAttempt);
         } else {
@@ -1129,6 +1156,9 @@ static double AACUnitCoordValue(id value) {
             strongSelf.ocrTapAttemptNorm = nil;
             strongSelf.ocrTapAttempt = 0;
             strongSelf.ocrTapHitView = nil;
+            if (strongSelf.ocrLastMethod.length > 0) {
+                [[AACLearning shared] recordSuccessForSignature:norm channel:strongSelf.ocrLastMethod];
+            }
             AACLogI(@"ocr verify OK: text gone after click (%@)", text);
             [strongSelf.overlay showToast:@"已自动点击"];
         }
@@ -1410,6 +1440,14 @@ static double AACUnitCoordValue(id value) {
     if (![clickKey isEqualToString:self.strategyKey ?: @""]) {
         self.strategyKey = clickKey;
         self.strategyStep = AACClickStrategyTouchSynth;
+        // Learned channel (v0.5.6): if a previous session found which delivery channel dismisses
+        // this target, start with that step instead of walking every strategy again.
+        NSString *learnedChannel = nil;
+        NSInteger learnedStep = [self learnedStrategyStepForSignature:clickKey channel:&learnedChannel];
+        if (learnedStep >= 0) {
+            self.strategyStep = learnedStep;
+            AACLogI(@"learned channel: %@ -> %@ (step %ld)", clickKey, learnedChannel, (long)learnedStep);
+        }
     }
     NSInteger step = self.strategyStep;
 
@@ -1621,6 +1659,9 @@ static double AACUnitCoordValue(id value) {
     if (gone) {
         AACLogI(@"verify OK: control gone after click (%@)%@",
                 clickKey, newLayerDetected ? @" [next layer already showing]" : @"");
+        if (mechanism.length > 0) {
+            [[AACLearning shared] recordSuccessForSignature:clickKey channel:mechanism];
+        }
         if (rule) {
             [self markRuleSuccess:rule];
         }
@@ -1678,9 +1719,38 @@ static double AACUnitCoordValue(id value) {
     if (rule) {
         [self markRuleFailure:rule];
     }
+    if (mechanism.length > 0) {
+        [[AACLearning shared] recordFailureForSignature:clickKey channel:mechanism];
+    }
     // Not a dead end: the next attempt uses the next strategy (fresh point -> response chain ->
     // semantic skip/close) and a fresh random point/timing after the randomized cooldown.
     [self advanceStrategyAfterFailureForKey:clickKey step:step];
+}
+
+/// Maps a remembered channel name to the AACClicker strategy step that delivers it.
+/// Returns -1 when there is no usable preference.
+- (NSInteger)learnedStrategyStepForSignature:(NSString *)signature channel:(NSString **)outChannel {
+    NSString *channel = [[AACLearning shared] preferredChannelForSignature:signature];
+    if (channel.length == 0) {
+        return -1;
+    }
+    NSInteger step = -1;
+    if ([channel isEqualToString:@"gesture-feed"]) {
+        step = AACClickStrategyGestureFeed;
+    } else if ([channel isEqualToString:@"direct-touch"]) {
+        step = AACClickStrategyDirectTouch;
+    } else if ([channel isEqualToString:@"semantic"]) {
+        step = AACClickStrategySemantic;
+    } else if ([channel isEqualToString:@"gesture-chain"] || [channel isEqualToString:@"gesture"]) {
+        step = AACClickStrategyResponseChain;
+    } else if ([channel isEqualToString:@"realtouch"] || [channel isEqualToString:@"realtouch-retap"]
+               || [channel isEqualToString:@"control"] || [channel isEqualToString:@"control-chain"]) {
+        step = AACClickStrategyTouchSynth;
+    }
+    if (step >= 0 && outChannel) {
+        *outChannel = channel;
+    }
+    return step;
 }
 
 - (void)markRuleSuccess:(NSMutableDictionary *)rule {
