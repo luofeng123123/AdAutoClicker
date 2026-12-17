@@ -156,6 +156,7 @@ static double AACUnitCoordValue(id value) {
 @property (nonatomic, assign) NSTimeInterval ocrLastTextDumpTime;
 @property (nonatomic, copy) NSString *ocrTapAttemptNorm;
 @property (nonatomic, assign) NSInteger ocrTapAttempt;
+@property (nonatomic, weak) UIView *ocrTapHitView;
 @end
 
 @implementation AACManager
@@ -777,12 +778,16 @@ static double AACUnitCoordValue(id value) {
     if (now < self.ocrVerifyUntil) {
         return;
     }
-    NSTimeInterval interval = MAX(0.3, [self.config doubleForKey:@"ocrIntervalMs"] / 1000.0);
-    if ((now - self.lastOCRTime) < interval) {
-        return;
-    }
     NSTimeInterval foregroundWindow = [self.config doubleForKey:@"ocrForegroundSeconds"];
-    if (foregroundWindow > 0.0 && self.lastActivationTime > 0.0 && (now - self.lastActivationTime) > foregroundWindow) {
+    BOOL hotWindow = (foregroundWindow <= 0.0 || self.lastActivationTime <= 0.0
+                      || (now - self.lastActivationTime) <= foregroundWindow);
+    NSTimeInterval intervalMs = hotWindow ? [self.config doubleForKey:@"ocrIntervalMs"]
+                                          : [self.config doubleForKey:@"ocrIdleIntervalMs"];
+    if (intervalMs <= 0.0) {
+        return; // idle OCR disabled
+    }
+    NSTimeInterval interval = MAX(0.3, intervalMs / 1000.0);
+    if ((now - self.lastOCRTime) < interval) {
         return;
     }
     self.lastOCRTime = now;
@@ -1040,6 +1045,7 @@ static double AACUnitCoordValue(id value) {
     AACLogI(@"ocr CLICK method=%@ attempt=%ld text=%@ score=%.1f conf=%.2f point=(%.3f, %.3f) screen=(%.1f, %.1f) window=%@ hit=%@ reason=%@",
             method, (long)attempt, text, score, confidence, unitPoint.x, unitPoint.y, screenPoint.x, screenPoint.y,
             NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]), reason ?: @"OCR");
+    self.ocrTapHitView = hitView;
     [self clearOCRPending];
     self.ocrVerifyUntil = now + 1.2;
     __weak typeof(self) weakSelf = self;
@@ -1059,6 +1065,21 @@ static double AACUnitCoordValue(id value) {
     UIApplication *app = [UIApplication sharedApplication];
     if (app.applicationState != UIApplicationStateActive) {
         self.ocrVerifyUntil = 0.0;
+        return;
+    }
+    UIView *tapView = self.ocrTapHitView;
+    if (!tapView || !tapView.window || tapView.hidden || tapView.alpha < 0.05) {
+        // The popup we tapped is gone. Even if the same OCR text is visible again right away, that
+        // is a NEW popup at the same spot (chained "关闭广告" windows): count this tap as success
+        // and let the next OCR pass target the new layer instead of suppressing it as a failure.
+        self.ocrSuppressNorm = nil;
+        self.ocrSuppressUntil = 0.0;
+        self.ocrTapAttemptNorm = nil;
+        self.ocrTapAttempt = 0;
+        self.ocrVerifyUntil = 0.0;
+        AACLogI(@"ocr verify OK: target view gone after click (%@)%@", text,
+                attempt == 0 ? @"" : @" [retry]");
+        [self.overlay showToast:@"已自动点击"];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -1107,6 +1128,7 @@ static double AACUnitCoordValue(id value) {
             strongSelf.ocrSuppressUntil = 0.0;
             strongSelf.ocrTapAttemptNorm = nil;
             strongSelf.ocrTapAttempt = 0;
+            strongSelf.ocrTapHitView = nil;
             AACLogI(@"ocr verify OK: text gone after click (%@)", text);
             [strongSelf.overlay showToast:@"已自动点击"];
         }

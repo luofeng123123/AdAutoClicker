@@ -128,6 +128,10 @@
         @"enableOCR": @YES,
         @"ocrForegroundSeconds": @12.0,
         @"ocrIntervalMs": @700,
+        // After ocrForegroundSeconds OCR keeps running at this slower interval while the app is
+        // active (chained popups can appear later at the same spot); 0 = stop OCR after the
+        // foreground window (lowest battery use, then only early popups are covered).
+        @"ocrIdleIntervalMs": @3000,
         @"ocrStableSeconds": @0.35,
         @"ocrFailureSuppressSeconds": @2.0,
         @"riskyWords": @[
