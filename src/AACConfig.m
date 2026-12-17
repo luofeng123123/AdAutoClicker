@@ -43,7 +43,9 @@
         // v3 (v0.4.4): deeper view-tree walk (maxDepth 24 / maxNodes 5000) so React Native modal
         // popups (e.g. small floating ads) are reached instead of hitting the old limits.
         // v4 (v0.5.3): OCR hot window 12s -> 15s and idle OCR off by default (battery saving).
-        @"configVersion": @4,
+        // v5 (v0.5.4): idle OCR at 3000ms after the 15s hot window (matches the 0.5.2 behaviour
+        // that caught every chained popup, with a 3s longer fast window).
+        @"configVersion": @5,
         @"enabled": @YES,
         // Observation mode by default: detect + log only, never click.
         @"autoClickEnabled": @NO,
@@ -129,9 +131,10 @@
         @"enableOCR": @YES,
         @"ocrForegroundSeconds": @15.0,
         @"ocrIntervalMs": @700,
-        // After ocrForegroundSeconds OCR stops by default (0) to save battery. Set a value (e.g.
-        // 3000) to keep scanning slower for chained popups that appear later at the same spot.
-        @"ocrIdleIntervalMs": @0,
+        // After ocrForegroundSeconds OCR keeps scanning at this slower interval while the app is
+        // active, so chained popups appearing later at the same spot are still dismissed.
+        // 0 would stop OCR after the hot window (lowest battery use).
+        @"ocrIdleIntervalMs": @3000,
         @"ocrStableSeconds": @0.35,
         @"ocrFailureSuppressSeconds": @2.0,
         @"riskyWords": @[
@@ -198,16 +201,25 @@
             needsSave = YES;
         }
         if (fileValues && [fileValues[@"configVersion"] integerValue] < 4) {
-            // Migration to configVersion 4 (v0.5.3): longer OCR hot window, idle OCR off by default.
+            // Migration to configVersion 4 (v0.5.3): longer OCR hot window.
+            NSNumber *fg = merged[@"ocrForegroundSeconds"];
+            if ([fg isKindOfClass:[NSNumber class]] && fabs([fg doubleValue] - 12.0) < 0.01) {
+                merged[@"ocrForegroundSeconds"] = @15.0;
+            }
+            merged[@"configVersion"] = @4;
+            needsSave = YES;
+        }
+        if (fileValues && [fileValues[@"configVersion"] integerValue] < 5) {
+            // Migration to configVersion 5 (v0.5.4): idle OCR every 3s after the 15s hot window.
             NSNumber *fg = merged[@"ocrForegroundSeconds"];
             if ([fg isKindOfClass:[NSNumber class]] && fabs([fg doubleValue] - 12.0) < 0.01) {
                 merged[@"ocrForegroundSeconds"] = @15.0;
             }
             NSNumber *idle = merged[@"ocrIdleIntervalMs"];
-            if ([idle isKindOfClass:[NSNumber class]] && fabs([idle doubleValue] - 3000.0) < 0.01) {
-                merged[@"ocrIdleIntervalMs"] = @0;
+            if (![idle isKindOfClass:[NSNumber class]] || fabs([idle doubleValue]) < 0.01) {
+                merged[@"ocrIdleIntervalMs"] = @3000;
             }
-            merged[@"configVersion"] = @4;
+            merged[@"configVersion"] = @5;
             needsSave = YES;
         }
         self.values = merged;
