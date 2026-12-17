@@ -40,6 +40,18 @@ typedef NS_ENUM(NSInteger, AACClickStrategyStep) {
 /// touchsynth retaps (v0.2.0).
 + (BOOL)preferGestureFeedAtView:(UIView *)view;
 
+/// Point-based variants used by manual timed coordinate taps (v0.4.2):
+/// YES when the view hit at a window point has NO enabled UIControl ancestor but DOES have a
+/// custom (non-UIKit) gesture recognizer on its chain — e.g. React Native's RCTTouchHandler /
+/// RCTSurfaceTouchHandler, which ignores [window sendEvent:] real touches and needs gesture feed.
++ (BOOL)preferGestureFeedAtWindowPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window;
+
+/// Feeds a synthesized tap (began -> ended) at the exact window point into the non-system gesture
+/// recognizers on the hit view's ancestor chain, letting them run their own touch handling
+/// (React Native dispatches JS touchStart/touchEnd from its root touch handler this way).
+/// Returns YES when at least one recognizer accepted the feed.
++ (BOOL)feedSyntheticTapToGesturesAtWindowPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window;
+
 /// Dispatches a click on the main thread using the given strategy step (see AACClickStrategyStep).
 /// clickMode: "auto" (built-in real touch when available, otherwise control events), "touchsynth" (same as auto),
 ///            "control" (always sendActionsForControlEvents:, never real touch).

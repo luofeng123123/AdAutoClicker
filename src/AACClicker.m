@@ -410,19 +410,20 @@ static NSArray<NSString *> *AACGestureTargetDescriptions(UIGestureRecognizer *re
     return out;
 }
 
-static void AACCollectChainGestures(UIView *start,
-                                    NSMutableArray<UIGestureRecognizer *> *gestures,
-                                    NSMutableArray<UIView *> *owners) {
+static void AACCollectChainGesturesUpTo(UIView *start,
+                                        NSMutableArray<UIGestureRecognizer *> *gestures,
+                                        NSMutableArray<UIView *> *owners,
+                                        NSInteger maxSteps) {
     UIView *cursor = start;
     NSInteger steps = 0;
-    while (cursor && steps < 16) {
+    while (cursor && steps < maxSteps) {
         if (![cursor isKindOfClass:[UIWindow class]] && cursor.userInteractionEnabled) {
             for (UIGestureRecognizer *gesture in cursor.gestureRecognizers) {
                 if (gesture.view != cursor) {
                     continue;
                 }
                 NSString *name = NSStringFromClass([gesture class]) ?: @"";
-                // Only skip UIKit's own private recognizers; ad-SDK recognizers may well have
+                // Only skip UIKit's own private recognizers; ad-SDK/RN recognizers may well have
                 // "SystemGesture" in their class name (e.g. GDT's GDTSystemGestureRecognizer).
                 if ([name hasPrefix:@"_UI"]) {
                     continue;
@@ -434,6 +435,26 @@ static void AACCollectChainGestures(UIView *start,
         cursor = cursor.superview;
         steps++;
     }
+}
+
+static void AACCollectChainGestures(UIView *start,
+                                    NSMutableArray<UIGestureRecognizer *> *gestures,
+                                    NSMutableArray<UIView *> *owners) {
+    AACCollectChainGesturesUpTo(start, gestures, owners, 16);
+}
+
+static UIView *AACHitViewAtWindowPoint(UIWindow *window, CGPoint pointInWindow) {
+    if (!window || ![NSThread isMainThread]) {
+        return nil;
+    }
+    if (!CGRectContainsPoint(window.bounds, pointInWindow)) {
+        return nil;
+    }
+    UIView *hit = [window hitTest:pointInWindow withEvent:nil];
+    if (!hit || hit == window) {
+        return nil;
+    }
+    return hit;
 }
 
 /// UIKit's stock recognizer families. Anything else on the chain is an app/SDK custom recognizer
@@ -599,6 +620,129 @@ static UIView *AACHitViewAtCenter(UIView *view) {
         }
     }
     return fedAny ? @"gesture-feed" : @"";
+}
+
++ (BOOL)preferGestureFeedAtWindowPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window {
+    if (![NSThread isMainThread]) {
+        return NO;
+    }
+    UIView *hit = AACHitViewAtWindowPoint(window, pointInWindow);
+    if (!hit) {
+        return NO;
+    }
+    // An enabled UIControl on the ancestor chain: the regular real-touch path handles it.
+    UIView *cursor = hit;
+    NSInteger steps = 0;
+    while (cursor && steps < 16) {
+        if (![cursor isKindOfClass:[UIWindow class]] && cursor.userInteractionEnabled &&
+            [cursor isKindOfClass:[UIControl class]] && ((UIControl *)cursor).enabled) {
+            return NO;
+        }
+        cursor = cursor.superview;
+        steps++;
+    }
+    NSMutableArray<UIGestureRecognizer *> *gestures = [NSMutableArray array];
+    NSMutableArray<UIView *> *owners = [NSMutableArray array];
+    // Deep walk (24 levels): RN wraps text deeply inside RCTView stacks before the root view that
+    // owns RCTTouchHandler / RCTSurfaceTouchHandler.
+    AACCollectChainGesturesUpTo(hit, gestures, owners, 24);
+    for (UIGestureRecognizer *gesture in gestures) {
+        if (AACIsBuiltinGestureFamily(gesture)) {
+            if ([gesture isKindOfClass:[UITapGestureRecognizer class]] &&
+                AACGestureTargetDescriptions(gesture).count == 0) {
+                return YES;
+            }
+            continue;
+        }
+        return YES;
+    }
+    return NO;
+}
+
++ (BOOL)feedSyntheticTapToGesturesAtWindowPoint:(CGPoint)pointInWindow inWindow:(UIWindow *)window {
+    if (![NSThread isMainThread] || !window) {
+        return NO;
+    }
+    UIView *hitView = AACHitViewAtWindowPoint(window, pointInWindow);
+    if (!hitView) {
+        return NO;
+    }
+    NSMutableArray<UIGestureRecognizer *> *gestures = [NSMutableArray array];
+    NSMutableArray<UIView *> *owners = [NSMutableArray array];
+    AACCollectChainGesturesUpTo(hitView, gestures, owners, 24);
+    NSMutableArray<NSString *> *details = [NSMutableArray array];
+    for (NSUInteger i = 0; i < gestures.count; i++) {
+        UIGestureRecognizer *gesture = gestures[i];
+        [details addObject:[NSString stringWithFormat:@"%@@%@(enabled=%d,state=%ld,targets=%@)",
+                            NSStringFromClass([gesture class]),
+                            NSStringFromClass([owners[i] class]),
+                            gesture.enabled ? 1 : 0,
+                            (long)gesture.state,
+                            [AACGestureTargetDescriptions(gesture) componentsJoinedByString:@","]]];
+    }
+    AACLogI(@"coord tap gesture feed: hit=%@ recognizers=%@",
+            NSStringFromClass([hitView class]), [details componentsJoinedByString:@" | "]);
+    if (gestures.count == 0) {
+        return NO;
+    }
+    UITouch *touch = AACCreateTouch(window, hitView, pointInWindow);
+    if (!touch) {
+        AACLogE(@"coord tap gesture feed: could not build UITouch");
+        return NO;
+    }
+    id event = AACCreateTouchesEvent([NSSet setWithObject:touch]);
+    if (!event) {
+        AACLogE(@"coord tap gesture feed: could not create UITouchesEvent");
+        return NO;
+    }
+    SEL beganSelector = NSSelectorFromString(@"touchesBegan:withEvent:");
+    SEL endedSelector = NSSelectorFromString(@"touchesEnded:withEvent:");
+    BOOL fedAny = NO;
+    for (UIGestureRecognizer *gesture in gestures) {
+        BOOL wasEnabled = gesture.enabled;
+        if (![gesture respondsToSelector:beganSelector] || ![gesture respondsToSelector:endedSelector]) {
+            AACLogD(@"coord tap gesture feed: %@ has no touchesBegan:/touchesEnded:, invoking targets directly",
+                    NSStringFromClass([gesture class]));
+            if ([self invokeGestureRecognizerTargets:gesture]) {
+                fedAny = YES;
+            }
+            continue;
+        }
+        if (!wasEnabled) {
+            gesture.enabled = YES;
+        }
+        BOOL fed = NO;
+        AACSetTouchInteger(touch, @"phase", "_phase", (NSInteger)UITouchPhaseBegan);
+        AACSetTouchPoint(touch, @"locationInWindow", "_locationInWindow", pointInWindow);
+        AACSetTouchDouble(touch, @"timestamp", "_timestamp", CACurrentMediaTime());
+        @try {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(gesture, beganSelector,
+                                                      [NSSet setWithObject:touch], (UIEvent *)event);
+            AACSetTouchInteger(touch, @"phase", "_phase", (NSInteger)UITouchPhaseEnded);
+            AACSetTouchPoint(touch, @"previousLocationInWindow", "_previousLocationInWindow", pointInWindow);
+            AACSetTouchDouble(touch, @"timestamp", "_timestamp", CACurrentMediaTime() + 0.09);
+            ((void (*)(id, SEL, id, id))objc_msgSend)(gesture, endedSelector,
+                                                      [NSSet setWithObject:touch], (UIEvent *)event);
+            fed = YES;
+        } @catch (NSException *exception) {
+            AACLogE(@"coord tap gesture feed: %@ threw %@", NSStringFromClass([gesture class]), exception.reason);
+        }
+        if (fed) {
+            fedAny = YES;
+            AACLogI(@"coord tap gesture feed: fed %@ on %@ enabled=%d state->%ld",
+                    NSStringFromClass([gesture class]),
+                    NSStringFromClass([gesture.view class]),
+                    wasEnabled ? 1 : 0, (long)gesture.state);
+            if (gesture.state == UIGestureRecognizerStatePossible) {
+                // The fake touch did not move the recognizer; fire its actions as a fallback.
+                if ([self invokeGestureRecognizerTargets:gesture]) {
+                    AACLogD(@"coord tap gesture feed: targets invoked directly for %@",
+                            NSStringFromClass([gesture class]));
+                }
+            }
+        }
+    }
+    return fedAny;
 }
 
 /// Synthesizes a touch and calls touchesBegan:/touchesEnded: on the hit view, exactly like UIKit

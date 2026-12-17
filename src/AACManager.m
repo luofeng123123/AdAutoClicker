@@ -479,6 +479,20 @@ static double AACUnitCoordValue(id value) {
     AACLogI(@"coord tap fire: activation #%ld delay=%.2fs trigger=%@ point=(%.3f, %.3f) screen=(%.1f, %.1f) window=%@ hit=%@",
             (long)activation, delay, trigger, nx, ny, screenPoint.x, screenPoint.y,
             NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]));
+    // React Native (RCTTouchHandler / RCTSurfaceTouchHandler) and some ad-SDK custom recognizers
+    // ignore touches injected via [window sendEvent:] and only listen to their own gesture
+    // recognizer callbacks. When the hit chain carries one of those, feed the synthetic tap
+    // straight into the recognizer(s) first; fall back to the real-touch path when nothing took it.
+    BOOL preferGestureFeed = [AACClicker preferGestureFeedAtWindowPoint:pointInWindow inWindow:targetWindow];
+    if (preferGestureFeed) {
+        BOOL fed = [AACClicker feedSyntheticTapToGesturesAtWindowPoint:pointInWindow inWindow:targetWindow];
+        AACLogI(@"coord tap gesture path: preferGestureFeed=1 fed=%d point=(%.3f, %.3f) window=%@ hit=%@",
+                fed, nx, ny, NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]));
+        if (fed) {
+            return;
+        }
+        AACLogI(@"coord tap gesture path: no recognizer accepted the synthetic tap, falling back to real touch");
+    }
     [AACRealTouch tapInWindow:targetWindow atPoint:pointInWindow duration:0.08 completion:^(BOOL finished) {
         AACLogI(@"coord tap finished: finished=%d point=(%.3f, %.3f) window=%@ hit=%@",
                 finished, nx, ny, NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]));
