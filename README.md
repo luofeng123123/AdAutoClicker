@@ -121,7 +121,7 @@ bash scripts/build.sh
 | `stableDuration` | 0.15 | 同一候选需连续稳定可见的时长（略小于扫描间隔，下一轮扫描即可点击） |
 | `userTouchQuiet` | 1.5 | 用户真实触摸后的静默时长 |
 | `launchTouchQuiet` | 0.5 | 冷启动 / 回到前台后的静默时长（开屏广告紧随启动出现，只需避开启动瞬间） |
-| `configVersion` | 5 | 配置结构版本；旧版 config.json 首次加载时自动迁移（`stableDuration` 0.25→0.15、`clickDelayJitterMs` 上限 350、删除废弃键；v0.4.4 起 `maxDepth`≤12→24、`maxNodes`≤2500→5000；v0.5.3 起 `ocrForegroundSeconds` 12→15；v0.5.4 起 `ocrIdleIntervalMs` 默认 3000） |
+| `configVersion` | 6 | 配置结构版本；旧版 config.json 首次加载时自动迁移（`stableDuration` 0.25→0.15、`clickDelayJitterMs` 上限 350、删除废弃键；v0.4.4 起 `maxDepth`≤12→24、`maxNodes`≤2500→5000；v0.5.3 起 `ocrForegroundSeconds` 12→15；v0.5.4 起 `ocrIdleIntervalMs` 默认 3000；v0.5.5 起 `ocrForegroundSeconds` 默认 20 且 `ocrIdleIntervalMs` 默认 0） |
 | `clickCooldown` | 2.0 | 两次点击冷却 |
 | `maxPerMinute` | 6 | 每分钟点击上限 |
 | `verifyDelay` | 0.9 | 第二次校验延迟；仅对“真实触摸点击且命中链上有可用 `UIControl`”生效，其余情况 0.4–0.5s 即判失败升级 |
@@ -135,9 +135,9 @@ bash scripts/build.sh
 | `countdownPatterns` | 3 条默认正则（见下） | “弱跳过”倒计时文案正则（忽略大小写、匹配原始文本、长度 ≤64 字符），用于不含“跳过/关闭”但实际是跳过按钮的文字，如 `广告5s`、`5秒后跳过`、`跳过3`；可自行增删，非法正则会被忽略（v0.4.3+） |
 | `detectCountdownLabels` | true | 是否启用 `countdownPatterns` 的候选收集与评分；false 时忽略这些正则（v0.4.3+） |
 | `enableOCR` | true | 系统 Vision OCR 文字识别兜底（v0.5.0+）：视图树扫描没找到候选时，截屏识别“跳过/关闭/跳过广告/关闭广告/广告Ns”等文字并按坐标点击；适合文字不在 UIKit 文本字段里的广告（React Native 新架构、WebView、Flutter/画布、图片文字） |
-| `ocrForegroundSeconds` | 15 | 回到前台后的前 N 秒按 `ocrIntervalMs` 快速运行 OCR（0 = 一直按快速间隔） |
+| `ocrForegroundSeconds` | 20 | 回到前台后的前 N 秒按 `ocrIntervalMs` 运行 OCR（0 = 一直按快速间隔） |
 | `ocrIntervalMs` | 700 | 前台热窗口内 OCR 运行间隔毫秒（视图树无候选时） |
-| `ocrIdleIntervalMs` | 3000 | 热窗口结束后继续降频 OCR 的间隔毫秒，可覆盖 15 秒后出现的连环悬浮窗（默认 3000，与 0.5.2 行为一致；设 0 则热窗口后停止 OCR 最省电，调大如 6000 更省电） |
+| `ocrIdleIntervalMs` | 0 | 热窗口结束后是否继续降频 OCR 的间隔毫秒（默认 0 = 20 秒后停止，省电；若想覆盖 20 秒后才出现的连环悬浮窗可设 3000 左右） |
 | `ocrStableSeconds` | 0.35 | OCR 文字需连续出现多久才点击（防识别抖动误触） |
 | `ocrFailureSuppressSeconds` | 2 | 点击后 OCR 复检文字仍在时，该文案冷却多少秒内不再点；冷却后换另一种投递方式重试（手势喂入 ↔ 真实触摸 ↔ 两者同时） |
 | `riskyWords` | 支付、购买、开通、订阅、下载、安装、允许、同意、授权、登录… | 命中即拒绝，优先于已采集规则 |

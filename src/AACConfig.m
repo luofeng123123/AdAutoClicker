@@ -45,7 +45,8 @@
         // v4 (v0.5.3): OCR hot window 12s -> 15s and idle OCR off by default (battery saving).
         // v5 (v0.5.4): idle OCR at 3000ms after the 15s hot window (matches the 0.5.2 behaviour
         // that caught every chained popup, with a 3s longer fast window).
-        @"configVersion": @5,
+        // v6 (v0.5.5): OCR only during the first 20s after returning to foreground, then stops.
+        @"configVersion": @6,
         @"enabled": @YES,
         // Observation mode by default: detect + log only, never click.
         @"autoClickEnabled": @NO,
@@ -129,12 +130,11 @@
         // delivery path as automatic clicks (real touch / gesture feed) and the result is verified
         // by re-running OCR: if the text is still there the phrase is suppressed for a while.
         @"enableOCR": @YES,
-        @"ocrForegroundSeconds": @15.0,
+        @"ocrForegroundSeconds": @20.0,
         @"ocrIntervalMs": @700,
-        // After ocrForegroundSeconds OCR keeps scanning at this slower interval while the app is
-        // active, so chained popups appearing later at the same spot are still dismissed.
-        // 0 would stop OCR after the hot window (lowest battery use).
-        @"ocrIdleIntervalMs": @3000,
+        // OCR stops after ocrForegroundSeconds (0 = stop after the hot window, lowest battery).
+        // Set e.g. 3000 to keep a slower OCR loop for chained popups that appear later on.
+        @"ocrIdleIntervalMs": @0,
         @"ocrStableSeconds": @0.35,
         @"ocrFailureSuppressSeconds": @2.0,
         @"riskyWords": @[
@@ -220,6 +220,17 @@
                 merged[@"ocrIdleIntervalMs"] = @3000;
             }
             merged[@"configVersion"] = @5;
+            needsSave = YES;
+        }
+        if (fileValues && [fileValues[@"configVersion"] integerValue] < 6) {
+            // Migration to configVersion 6 (v0.5.5): OCR runs for 20s after returning to foreground
+            // and then stops (no idle OCR loop).
+            NSNumber *fg = merged[@"ocrForegroundSeconds"];
+            if ([fg isKindOfClass:[NSNumber class]] && ([fg doubleValue] <= 15.01 || [fg doubleValue] > 20.0)) {
+                merged[@"ocrForegroundSeconds"] = @20.0;
+            }
+            merged[@"ocrIdleIntervalMs"] = @0;
+            merged[@"configVersion"] = @6;
             needsSave = YES;
         }
         self.values = merged;
