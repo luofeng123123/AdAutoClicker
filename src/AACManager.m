@@ -153,6 +153,9 @@ static double AACUnitCoordValue(id value) {
 @property (nonatomic, copy) NSString *ocrSuppressNorm;
 @property (nonatomic, assign) NSTimeInterval ocrSuppressUntil;
 @property (nonatomic, assign) NSTimeInterval ocrLastNoMatchLogTime;
+@property (nonatomic, assign) NSTimeInterval ocrLastTextDumpTime;
+@property (nonatomic, copy) NSString *ocrTapAttemptNorm;
+@property (nonatomic, assign) NSInteger ocrTapAttempt;
 @end
 
 @implementation AACManager
@@ -557,8 +560,8 @@ static double AACUnitCoordValue(id value) {
     if (scale < 1.0) {
         scale = 1.0;
     }
-    if (scale > 2.0) {
-        scale = 2.0;
+    if (scale > 3.0) {
+        scale = 3.0;
     }
     NSMutableArray<UIWindow *> *appWindows = [NSMutableArray array];
     for (UIWindow *window in [self coordTapWindowsTopFirst]) {
@@ -668,6 +671,7 @@ static double AACUnitCoordValue(id value) {
     BOOL textHit = NO;
     BOOL exactHit = NO;
     BOOL matchedSpecific = NO;
+    BOOL matchedSymbolOnly = NO;
     for (NSString *target in [self.config arrayForKey:@"targetTexts"]) {
         if (![target isKindOfClass:[NSString class]]) {
             continue;
@@ -682,10 +686,16 @@ static double AACUnitCoordValue(id value) {
                 exactHit = YES;
             }
             BOOL generic = [normalizedTarget isEqualToString:@"关闭"] || [normalizedTarget isEqualToString:@"close"];
-            if (!generic) {
+            BOOL symbol = normalizedTarget.length == 1 && ![normalizedTarget canBeConvertedToEncoding:NSASCIIStringEncoding];
+            if (symbol) {
+                matchedSymbolOnly = YES;
+            } else if (!generic) {
                 matchedSpecific = YES;
             }
         }
+    }
+    if (matchedSpecific) {
+        matchedSymbolOnly = NO;
     }
     BOOL countdown = AACTextMatchesPatterns(trim, [self.config arrayForKey:@"countdownPatterns"]);
     if (!textHit && !countdown) {
@@ -713,9 +723,14 @@ static double AACUnitCoordValue(id value) {
     if (!corner && area > 0.08) {
         return nil;
     }
+    // Symbol-only matches (× / ✕ ...) are the least reliable OCR results: require a confident,
+    // small, corner-positioned read and give them no exact/corner bonus so real words win.
+    if (matchedSymbolOnly && (confidence < 0.45f || !corner || area > 0.02)) {
+        return nil;
+    }
     CGFloat score = 5.0;
     NSMutableArray<NSString *> *reasons = [NSMutableArray arrayWithObject:@"OCR文本"];
-    if (exactHit) {
+    if (exactHit && !matchedSymbolOnly) {
         score += 1.0;
         [reasons addObject:@"精确目标"];
     }
@@ -723,7 +738,7 @@ static double AACUnitCoordValue(id value) {
         score += 2.0;
         [reasons addObject:@"倒计时"];
     }
-    if (corner) {
+    if (corner && !matchedSymbolOnly) {
         score += 1.0;
         [reasons addObject:@"角落"];
     }
@@ -799,6 +814,7 @@ static double AACUnitCoordValue(id value) {
     }
     NSDictionary *best = nil;
     NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    NSMutableArray<NSString *> *dumpParts = [NSMutableArray array];
     for (NSDictionary *obs in observations) {
         NSString *text = obs[@"text"];
         if (![text isKindOfClass:[NSString class]]) {
@@ -807,10 +823,21 @@ static double AACUnitCoordValue(id value) {
         if (texts.count < 6 && text.length <= 16) {
             [texts addObject:text];
         }
+        if (dumpParts.count < 10 && text.length <= 16) {
+            [dumpParts addObject:[NSString stringWithFormat:@"%@@(%.2f,%.2f,%.2f,%.2f,c%.2f)",
+                                  text,
+                                  [obs[@"x"] doubleValue], [obs[@"y"] doubleValue],
+                                  [obs[@"w"] doubleValue], [obs[@"h"] doubleValue],
+                                  [obs[@"confidence"] floatValue]]];
+        }
         NSDictionary *match = [self ocrMatchForObservation:obs];
         if (match && (!best || [match[@"score"] doubleValue] > [best[@"score"] doubleValue])) {
             best = match;
         }
+    }
+    if (dumpParts.count > 0 && (now - self.ocrLastTextDumpTime) > 2.0) {
+        self.ocrLastTextDumpTime = now;
+        AACLogD(@"ocr texts: %@", [dumpParts componentsJoinedByString:@" | "]);
     }
     if (!best) {
         if (self.ocrPendingNorm.length > 0) {
@@ -962,20 +989,35 @@ static double AACUnitCoordValue(id value) {
                 unitPoint.x, unitPoint.y, text);
         return;
     }
-    NSString *method = @"realtouch";
-    if ([AACClicker preferGestureFeedAtWindowPoint:pointInWindow inWindow:targetWindow]) {
+    BOOL preferGesture = [AACClicker preferGestureFeedAtWindowPoint:pointInWindow inWindow:targetWindow];
+    NSInteger attempt = [self.ocrTapAttemptNorm isEqualToString:norm] ? self.ocrTapAttempt : 0;
+    // Retry cycles between delivery channels when OCR verify says the text is still visible:
+    // 0 = gesture feed (RN/WebView-style recognizers), 1 = real touch ([window sendEvent:]),
+    // 2 = both (gesture feed then real touch). Apps whose recognizer needs a real event get their chance.
+    NSInteger mode = preferGesture ? (attempt % 3) : 0;
+    NSString *method = @"";
+    if (preferGesture && (mode == 0 || mode == 2)) {
         BOOL fed = [AACClicker feedSyntheticTapToGesturesAtWindowPoint:pointInWindow inWindow:targetWindow];
-        AACLogI(@"ocr gesture path: preferGestureFeed=1 fed=%d text=%@ hit=%@",
-                fed, text, NSStringFromClass([hitView class]));
+        AACLogI(@"ocr gesture path: preferGestureFeed=1 fed=%d text=%@ hit=%@ mode=%ld",
+                fed, text, NSStringFromClass([hitView class]), (long)mode);
         if (fed) {
             method = @"gesture-feed";
         }
     }
-    if (![method isEqualToString:@"gesture-feed"]) {
+    if (![method isEqualToString:@"gesture-feed"] || mode == 2) {
         [AACRealTouch tapInWindow:targetWindow atPoint:pointInWindow duration:0.08 completion:^(BOOL finished) {
             AACLogD(@"ocr real touch finished: finished=%d text=%@ hit=%@",
                     finished, text, NSStringFromClass([hitView class]));
         }];
+        if (method.length == 0) {
+            method = @"realtouch";
+        } else {
+            method = @"gesture-feed+realtouch";
+        }
+    }
+    if (attempt > 0) {
+        self.ocrTapAttemptNorm = norm;
+        self.ocrTapAttempt = attempt;
     }
     self.lastClickTime = now;
     [self.clickTimes addObject:@(now)];
@@ -995,8 +1037,8 @@ static double AACUnitCoordValue(id value) {
         self.clickChainCount = 0;
         self.clickChainStart = 0.0;
     }
-    AACLogI(@"ocr CLICK method=%@ text=%@ score=%.1f conf=%.2f point=(%.3f, %.3f) screen=(%.1f, %.1f) window=%@ hit=%@ reason=%@",
-            method, text, score, confidence, unitPoint.x, unitPoint.y, screenPoint.x, screenPoint.y,
+    AACLogI(@"ocr CLICK method=%@ attempt=%ld text=%@ score=%.1f conf=%.2f point=(%.3f, %.3f) screen=(%.1f, %.1f) window=%@ hit=%@ reason=%@",
+            method, (long)attempt, text, score, confidence, unitPoint.x, unitPoint.y, screenPoint.x, screenPoint.y,
             NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]), reason ?: @"OCR");
     [self clearOCRPending];
     self.ocrVerifyUntil = now + 1.2;
@@ -1050,13 +1092,21 @@ static double AACUnitCoordValue(id value) {
             return;
         }
         if (still) {
+            NSInteger nextAttempt = (strongSelf.ocrTapAttemptNorm.length > 0 && [strongSelf.ocrTapAttemptNorm isEqualToString:norm])
+                ? strongSelf.ocrTapAttempt
+                : 0;
+            strongSelf.ocrTapAttemptNorm = norm;
+            strongSelf.ocrTapAttempt = nextAttempt + 1;
             NSTimeInterval suppress = MAX(1.0, [strongSelf.config doubleForKey:@"ocrFailureSuppressSeconds"]);
             strongSelf.ocrSuppressNorm = norm;
             strongSelf.ocrSuppressUntil = CACurrentMediaTime() + suppress;
-            AACLogI(@"ocr verify failed: text still visible after click (%@); suppressing %.0fs", text, suppress);
+            AACLogI(@"ocr verify failed: text still visible after click (%@); suppressing %.0fs, next delivery attempt=%ld",
+                    text, suppress, (long)strongSelf.ocrTapAttempt);
         } else {
             strongSelf.ocrSuppressNorm = nil;
             strongSelf.ocrSuppressUntil = 0.0;
+            strongSelf.ocrTapAttemptNorm = nil;
+            strongSelf.ocrTapAttempt = 0;
             AACLogI(@"ocr verify OK: text gone after click (%@)", text);
             [strongSelf.overlay showToast:@"已自动点击"];
         }
@@ -1077,6 +1127,8 @@ static double AACUnitCoordValue(id value) {
     self.ocrVerifyUntil = 0.0;
     self.ocrSuppressNorm = nil;
     self.ocrSuppressUntil = 0.0;
+    self.ocrTapAttemptNorm = nil;
+    self.ocrTapAttempt = 0;
     [self clearOCRPending];
     [self startTimerWithInterval:[self fastScanInterval]];
     [self scheduleImmediateTick];

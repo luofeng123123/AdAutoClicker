@@ -12,8 +12,8 @@ NSArray<NSDictionary *> *AACRecognizeTextInImage(UIImage *image, NSString **outE
     @autoreleasepool {
         VNRecognizeTextRequest *request = [[VNRecognizeTextRequest alloc] init];
         request.recognitionLevel = VNRequestTextRecognitionLevelAccurate;
-        request.usesLanguageCorrection = NO;
-        request.minimumTextHeight = 0.008f;
+        request.usesLanguageCorrection = YES;
+        request.minimumTextHeight = 0.006f;
         @try {
             request.recognitionLanguages = @[ @"zh-Hans", @"en-US" ];
         } @catch (NSException *exception) {

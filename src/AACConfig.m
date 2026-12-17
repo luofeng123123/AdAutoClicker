@@ -129,7 +129,7 @@
         @"ocrForegroundSeconds": @12.0,
         @"ocrIntervalMs": @700,
         @"ocrStableSeconds": @0.35,
-        @"ocrFailureSuppressSeconds": @5.0,
+        @"ocrFailureSuppressSeconds": @2.0,
         @"riskyWords": @[
             @"支付", @"购买", @"开通", @"订阅", @"续费", @"下载", @"安装", @"允许", @"同意",
             @"授权", @"登录", @"注册", @"领取", @"抽奖", @"立即体验", @"立即下载",
