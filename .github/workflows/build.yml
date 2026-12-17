@@ -29,20 +29,26 @@ jobs:
 
       - name: Inspect artifact
         run: |
-          file dist/AdAutoClicker.dylib
+          ls -l dist
+          file dist/AdAutoClicker.dylib dist/AdAutoClicker-arm64.dylib
           lipo -info dist/AdAutoClicker.dylib
+          lipo -info dist/AdAutoClicker-arm64.dylib
           otool -L dist/AdAutoClicker.dylib
 
       - name: Upload dylib artifact
         uses: actions/upload-artifact@v4
         with:
           name: AdAutoClicker-dylib
-          path: dist/AdAutoClicker.dylib
+          path: |
+            dist/AdAutoClicker.dylib
+            dist/AdAutoClicker-arm64.dylib
           if-no-files-found: error
 
       - name: Attach dylib to GitHub Release (tags only)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/AdAutoClicker.dylib
+          files: |
+            dist/AdAutoClicker.dylib
+            dist/AdAutoClicker-arm64.dylib
           generate_release_notes: true

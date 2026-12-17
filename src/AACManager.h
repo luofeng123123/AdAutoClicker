@@ -4,4 +4,5 @@
 + (instancetype)shared;
 - (void)start;
 - (void)recordUserTouch;
+- (void)handleThreeFingerPress;
 @end

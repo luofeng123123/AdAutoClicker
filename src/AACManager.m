@@ -10,6 +10,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
 #import <dispatch/dispatch.h>
+#import <math.h>
 
 @interface UIApplication (AACTouchHook)
 - (void)aac_sendEvent:(UIEvent *)event;
@@ -18,8 +19,23 @@
 @implementation UIApplication (AACTouchHook)
 - (void)aac_sendEvent:(UIEvent *)event {
     [self aac_sendEvent:event];
-    if (event.type == UIEventTypeTouches && [event allTouches].count > 0) {
-        [[AACManager shared] recordUserTouch];
+    if (event.type != UIEventTypeTouches) {
+        return;
+    }
+    NSSet<UITouch *> *touches = [event allTouches];
+    if (touches.count == 0) {
+        return;
+    }
+    [[AACManager shared] recordUserTouch];
+    NSUInteger activeFingers = 0;
+    for (UITouch *touch in touches) {
+        UITouchPhase phase = touch.phase;
+        if (phase == UITouchPhaseBegan || phase == UITouchPhaseMoved || phase == UITouchPhaseStationary) {
+            activeFingers++;
+        }
+    }
+    if (activeFingers >= 3) {
+        [[AACManager shared] handleThreeFingerPress];
     }
 }
 @end
@@ -72,6 +88,11 @@ static UIView *AACTopLevelContainer(UIView *view) {
 @property (nonatomic, strong) AACScanner *scanner;
 @property (nonatomic, strong) AACOverlay *overlay;
 @property (nonatomic, strong) NSTimer *timer;
+@property (nonatomic, assign) NSTimeInterval currentScanInterval;
+@property (nonatomic, assign) BOOL tickScheduled;
+@property (nonatomic, assign) NSTimeInterval lastAdSignalTime;
+@property (nonatomic, copy) NSString *overlayCandidateKey;
+@property (nonatomic, assign) NSTimeInterval lastThreeFingerRevealTime;
 
 @property (nonatomic, assign) NSTimeInterval lastUserTouch;
 @property (nonatomic, assign) NSTimeInterval lastClickTime;
@@ -168,9 +189,10 @@ static UIView *AACTopLevelContainer(UIView *view) {
     [center addObserver:self selector:@selector(appDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [center addObserver:self selector:@selector(windowDidBecomeVisible:) name:UIWindowDidBecomeVisibleNotification object:nil];
 
-    NSTimeInterval interval = MAX(0.1, [self.config doubleForKey:@"scanIntervalMs"] / 1000.0);
-    self.timer = [NSTimer timerWithTimeInterval:interval target:self selector:@selector(tick) userInfo:nil repeats:YES];
-    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+    // v0.3.1 adaptive scanning: start fast (a splash ad may already be showing); tick() drops to
+    // idleScanIntervalMs when no ad signal has been seen for 2s, and the timer is stopped while
+    // the app is in the background.
+    [self startTimerWithInterval:[self fastScanInterval]];
 
     NSString *version = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
     BOOL realTouchReady = [AACClicker isTouchSynthAvailable];
@@ -217,6 +239,65 @@ static UIView *AACTopLevelContainer(UIView *view) {
     self.lastUserTouch = CACurrentMediaTime() - (quiet - launchQuiet);
 }
 
+#pragma mark - Scan timer / three-finger reveal
+
+- (NSTimeInterval)fastScanInterval {
+    return MAX(0.1, [self.config doubleForKey:@"scanIntervalMs"] / 1000.0);
+}
+
+- (NSTimeInterval)idleScanInterval {
+    NSTimeInterval idle = MAX(0.2, [self.config doubleForKey:@"idleScanIntervalMs"] / 1000.0);
+    return MAX([self fastScanInterval], idle);
+}
+
+- (void)startTimerWithInterval:(NSTimeInterval)interval {
+    if (self.timer && fabs(self.currentScanInterval - interval) < 0.01) {
+        return;
+    }
+    [self.timer invalidate];
+    self.currentScanInterval = interval;
+    self.timer = [NSTimer timerWithTimeInterval:interval target:self selector:@selector(tick) userInfo:nil repeats:YES];
+    [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
+}
+
+- (void)stopTimer {
+    [self.timer invalidate];
+    self.timer = nil;
+    self.currentScanInterval = 0.0;
+}
+
+/// Coalesces event-driven wake-ups (app became active / a window became visible) into one extra
+/// scan on the next main-queue turn instead of waiting for the idle timer.
+- (void)scheduleImmediateTick {
+    if (self.tickScheduled || ![NSThread isMainThread]) {
+        return;
+    }
+    self.tickScheduled = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        AACManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        strongSelf.tickScheduled = NO;
+        [strongSelf tick];
+    });
+}
+
+- (void)handleThreeFingerPress {
+    if (!self.started || !self.overlay) {
+        return;
+    }
+    NSTimeInterval now = CACurrentMediaTime();
+    if ((now - self.lastThreeFingerRevealTime) < 1.0) {
+        return;
+    }
+    self.lastThreeFingerRevealTime = now;
+    NSTimeInterval seconds = MAX(1.0, [self.config doubleForKey:@"ballRevealSeconds"]);
+    AACLogI(@"three-finger press: revealing floating ball for %.0fs", seconds);
+    [self.overlay revealBallForSeconds:seconds];
+}
+
 - (void)installSendEventHook {
     static BOOL installed = NO;
     if (installed) {
@@ -239,24 +320,50 @@ static UIView *AACTopLevelContainer(UIView *view) {
 - (void)appDidBecomeActive:(NSNotification *)notification {
     [self resetTouchQuietForLaunch];
     [self resetPending];
+    [self.overlay ensureOnTop];
+    self.lastAdSignalTime = CACurrentMediaTime();
+    [self startTimerWithInterval:[self fastScanInterval]];
+    [self scheduleImmediateTick];
 }
 
 - (void)appWillResignActive:(NSNotification *)notification {
     [self resetPending];
+    [self stopTimer]; // no scanning while the app is not active
 }
 
 - (void)appDidEnterBackground:(NSNotification *)notification {
     [self resetPending];
+    [self stopTimer];
 }
 
 - (void)windowDidBecomeVisible:(NSNotification *)notification {
-    // A splash-ad SDK may create its own high-level window at any time; re-raise immediately.
+    // A splash-ad SDK may create its own high-level window at any time; re-raise immediately and
+    // scan right away instead of waiting for the (possibly idle) timer.
     if ([NSThread isMainThread]) {
         [self.overlay ensureOnTop];
+        [self scheduleImmediateTick];
     } else {
         dispatch_async(dispatch_get_main_queue(), ^{
             [self.overlay ensureOnTop];
+            [self scheduleImmediateTick];
         });
+    }
+}
+
+/// Switches between fast (candidate / ad layer present) and idle scanning. Runs only while the
+/// timer is alive, so a backgrounded app never restarts scanning from here.
+- (void)updateScanIntervalWithSignal:(BOOL)adSignal now:(NSTimeInterval)now {
+    if (!self.timer) {
+        return;
+    }
+    if (adSignal) {
+        self.lastAdSignalTime = now;
+    }
+    BOOL active = adSignal || (now - self.lastAdSignalTime) < 2.0;
+    NSTimeInterval desired = active ? [self fastScanInterval] : [self idleScanInterval];
+    if (fabs(self.currentScanInterval - desired) > 0.01) {
+        AACLogD(@"scan interval -> %.0fms (%@)", desired * 1000.0, active ? @"ad signal" : @"idle");
+        [self startTimerWithInterval:desired];
     }
 }
 
@@ -331,7 +438,6 @@ static UIView *AACTopLevelContainer(UIView *view) {
     if (![self.config boolForKey:@"enabled"]) {
         return;
     }
-    [self.overlay ensureOnTop];
     UIApplication *app = [UIApplication sharedApplication];
     if (app.applicationState != UIApplicationStateActive) {
         return;
@@ -353,7 +459,18 @@ static UIView *AACTopLevelContainer(UIView *view) {
     }
     [self logCandidate:best];
     [self logTopCandidates:matches];
+    BOOL adSignal = (best != nil);
+    if (!adSignal) {
+        for (NSString *context in self.scanner.lastAdContexts) {
+            if ([context containsString:@"adLayer=1"]) {
+                adSignal = YES;
+                break;
+            }
+        }
+    }
+    [self updateScanIntervalWithSignal:adSignal now:now];
     if (!best) {
+        self.overlayCandidateKey = nil;
         [self resetPending];
         // The ad layer is gone: forget the escalation state for the previous candidate.
         if (self.strategyKey && (now - self.lastCandidateSeenTime) > 2.0) {
@@ -370,6 +487,12 @@ static UIView *AACTopLevelContainer(UIView *view) {
         return;
     }
     self.lastCandidateSeenTime = now;
+    if (![best.key isEqualToString:self.overlayCandidateKey ?: @""]) {
+        // A new candidate appeared: make sure the floating ball is above its window (the ad SDK
+        // may have created a higher-level window without a visible-window notification).
+        self.overlayCandidateKey = best.key;
+        [self.overlay ensureOnTop];
+    }
 
     if (now < self.chainPauseUntil) {
         // Chained ad layers: several clicks happened in a row, back off briefly to avoid an endless loop.

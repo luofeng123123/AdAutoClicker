@@ -6,7 +6,7 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 
 ## 功能
 
-- 悬浮球菜单：采集目标按钮（教学）、开关自动点击、查看日志、分享配置/规则/日志、清空本 App 规则
+- 悬浮球菜单：采集目标按钮（教学）、开关自动点击、查看日志、分享配置/规则/日志、清空本 App 规则；v0.3.1 起悬浮球显示 30 秒后自动隐藏（不影响识别/点击），**三指同时按压屏幕**可再次呼出 30 秒，点悬浮球或进入菜单会重新计时（`ballAutoHideSeconds` / `ballRevealSeconds` 可调，设为 0 关闭自动隐藏）
 - 悬浮球/教学窗口层级：基础为 `UIWindowLevelAlert + 1000`，并在每次扫描、窗口变为可见时取当前最高 App 窗口（排除系统键盘/文本窗口）再 +100，自动盖住穿山甲/优量汇等用独立 `UIWindow` 展示的开屏广告；教学窗口始终比悬浮球再高 100
 - 扫描所有可见 App 窗口（排除插件自己的悬浮球/教学窗口，以及 `UITextEffectsWindow`、键盘等系统窗口），按评分挑选广告里的关闭/跳过控件
 - 教学采集（v0.1.5+）：在点击位置对所有 App 窗口自上而下做 hitTest，跳过系统窗口（旧版会误把 `UITextEffectsWindow` 当目标，采出整屏 `UIWindow` 的废规则）；拒绝把 `UIWindow`/窗口根视图/整屏空白当成按钮，点偏时提示“这里不是按钮，请点在跳过/关闭按钮上重试”；加载 `rules.json` 时自动丢弃 `controlClass` 为 `UIWindow` 的旧废规则并记日志
@@ -15,6 +15,7 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 - 纯图片跳过按钮（无任何文字）：在已认定广告层内，按钮尺寸（≥16pt）、位于右上/右下/左下角、面积小的可交互控件自动达到阈值（3+1+1=5）被点击；自带其他文字的视图（如底部“隐私政策”链接）不加结构分；左上角不加成以免误点 App 返回键；滚动容器内不参与，可通过 `detectImageOnlyButtons=false` 关闭
 - 广告层内的自定义跳过控件（v0.1.6+）：广告层内除 `UIControl`/手势视图外，普通 `UIView`（可交互）以及文本命中“跳过/关闭”的 `UILabel` 也参与打分，配合内置真实触摸（`realtouch`）点击其中心（优量汇 GDT 开屏的“跳过”就属于这种非 `UIControl` 视图）；面积超过窗口 30% 的视图扣 8 分并记“整屏容器”，避免点到广告根容器中心（CTA）
 - 点击失败后的分级重试（v0.1.7+，v0.1.8 快速升级，v0.1.9 触摸直投/手势喂入，v0.1.10 收录广告 SDK 自研手势）：同一广告层的点击校验失败后不再原样重复，而是按策略逐级升级：`step 0` 内置真实触摸（`realtouch`，自建 `UITouch`/`UITouchesEvent` 经 `[window sendEvent:]` 投递）点真正的“跳过”文本标签（`AACTapTargetInView` 把纯容器解析到内部 `UILabel`，日志 `tap target resolved`）→ `step 1` 换目标内另一落点再点一次（`realtouch-retap`）→ `step 2` 从命中视图沿响应链找可用 `UIControl` 发 down/up 或启用中的 `UITapGestureRecognizer` 直接触发 target/action（`control-chain` / `gesture-chain`，日志打印每级祖先的 `g=` 手势数/`c=` 控件数）→ `step 3` 手势喂入（`gesture-feed`）：自建 `UITouch`+`UITouchesEvent` 喂给命中视图祖先链上的手势识别器（v0.1.10 起不再跳过类名含 `SystemGesture` 的 SDK 自研识别器，如 `GDTSystemGestureRecognizer`，只排除 `_UI` 开头的 UIKit 私有类），让其自身状态机按真实坐标识别（日志 `gesture feed: hit=.. recognizers=类@视图(enabled,state,targets)..`）；若识别器没有 `touchesBegan:/touchesEnded:` 或仍停在 Possible，则兜底直接触发它的 target/action → `step 4` 触摸直投（`direct-touch`）：自建 `UITouch` 对命中视图调用 `touchesBegan:/touchesEnded:`，由 UIResponder 默认转发到祖先的自定义触摸处理 → `step 5` 语义兜底：只在广告层的 SDK 对象（GDT/CSJ 等及其 ivar 引用的 SDK 对象）上查找并调用无参 `skip*`/`close*`/`dismiss*` 动作方法（v0.1.10 排除 `originSkipView`/`skipButtonCenter`/`closeNodes` 这类属性 getter，最多尝试 5 个；`enableSemanticFallback=false` 可关闭）；日志 `semantic fallback: ad objects=[...] matches=N probe=[...]` 列出含关键词的方法名与参数类型，`semantic dump: [...]` 列出 SDK 手势/关闭服务类的方法名；六步都失败后从头循环。每次失败后下一策略在约 0.1–0.15s 内立即执行（跳过冷却/稳定期/随机等待），升级后的复核只等 0.5s（首次仍是 0.4s + `verifyDelay`），保证 5 秒开屏广告在自动关闭前能跑完所有策略，仍受每分钟上限与连续层保护约束。v0.2.0 起：若目标命中链上没有可用 `UIControl` 但存在广告 SDK 自研手势识别器（如 GDT 开屏的 `GDTSystemGestureRecognizer`），step 0 会直接改为手势喂入（日志 `gesture-feed first: ... (step 0 -> 3)`），不再先浪费约 1.5s 做对 GDT 必然无效的 step 0/1；失败升级改为 50ms 后主动补跑一次扫描（`dispatch_after` 触发 `tick`），不再被 250ms 扫描周期量化到约 0.3s；中间失败日志降为 DEBUG，只有整轮策略都失败才记 ERROR 并弹 toast
+- 省电扫描（v0.3.1+）：定时扫描不再固定 250ms 常驻——前台无广告信号（无候选且无 `adLayer=1`）超过 2 秒自动降到 `idleScanIntervalMs`（默认 1200ms，约 1/6 频率）；一旦出现广告层/候选立即回到 `scanIntervalMs`（默认 250ms）快扫；App 退到后台/失活时定时器直接停掉（回到前台立即扫一轮），窗口变为可见（`UIWindowDidBecomeVisible`，如开屏广告自建窗口）也会立即触发一次扫描，开屏检测延迟不增加；悬浮球置顶只在启动、回前台、新窗口出现、候选切换时执行，不再每轮调用
 - 点击诊断（v0.1.7+，v0.3.0 内置化）：启动打印 `RealTouch diagnostics: {...}`（`UITouch` 私有 ivar、`UITouchesEvent` 初始化方法是否可用）；每次点按前打印 `tap point (x, y) variant=.. target=.. hit=.. gestures=.. control=.. chain=..`，交付时打印 `real touch: window=.. hit=.. target=.. point=(..) duration=.. sendEvent=.. direct=.. control=..`，即该坐标上 UIKit hitTest 命中的视图、祖先链与投递路径
 - 倒计时时机（v0.1.7+）：`CLICK` 与 `verify failed` 日志都带 `countdown=N`；可设 `waitCountdownBeforeClick=true` 让它只在倒计时 ≤1 时才点击（用于判断某些 SDK 是否倒计时期间不响应跳过）；v0.1.8 起不再用“倒计时补点”打断策略升级（倒计时 1 的补点会挤掉后续策略）
 - 校验时机（v0.1.7+，v0.2.0 收紧）：点击后 0.4s 先查一次（快速关闭的广告立即判成功）；只有“真实触摸（`realtouch`）且命中链上有可用 `UIControl`”时，0.4s 仍可见才会在 `verifyDelay`（默认 0.9s）再查一次（防止关闭动画慢于 0.4s 被误判）；手势喂入、非控件视图及升级后的步骤一律 0.4–0.5s 直接判失败并升级；日志带 `method`/`step`/`countdown`
@@ -58,7 +59,7 @@ git tag v1.0.0
 git push origin v1.0.0
 ```
 
-产物是 `arm64 + arm64e` 胖二进制，最低部署版本 iOS 14.0，安装名 `@rpath/AdAutoClicker.dylib`。
+产物是 `arm64 + arm64e` 胖二进制，最低部署版本 iOS 14.0，安装名 `@rpath/AdAutoClicker.dylib`。v0.3.1 起构建脚本改用 `-Os` + `-Wl,-dead_strip` + `-Wl,-x` + `strip -x` 压缩体积，并同时产出 **`AdAutoClicker-arm64.dylib`**（单架构，体积约 fat 版一半，只注入普通第三方 App 时用这个即可；`AdAutoClicker.dylib` 保留给需要 arm64e 切片的 App/系统 App）。artifact 里两个文件都会上传。
 
 本地构建（macOS + Xcode）：
 
@@ -90,7 +91,7 @@ bash scripts/build.sh
 1. **观察**：默认 `autoClickEnabled=false`。打开有广告的 App，日志会记录 `candidate` / `would-click`（分数、类名、文本、相对坐标、命中原因）；没有候选时每 2 秒记录一次各窗口的广告层判断（`no candidate; windows: ... adLayer=0/1 cta=.. mark=.. skip=.. countdown=..`），不会点击。
 2. **自动**：开启自动点击后，广告出现时插件自己判断广告层并定位跳过/关闭控件，日志出现 `candidate` → `CLICK method=...` → `verify OK`；关掉一层后若又弹新层，会记 `NEW layer` 并继续点击新层按钮。
 3. **采集（可选兜底）**：若某个特殊控件自动识别不到，再点悬浮球 → “采集目标按钮（教学）”→ 点该按钮 → 确认保存，规则作为 +5 分信号参与匹配。
-4. 悬浮球菜单可随时切回观察模式、查看日志、分享文件或清空规则。悬浮球可拖动，位置记在宿主 App 的 `NSUserDefaults`。
+4. 悬浮球菜单可随时切回观察模式、查看日志、分享文件或清空规则。悬浮球可拖动，位置记在宿主 App 的 `NSUserDefaults`。悬浮球启动约 30 秒后自动隐藏；隐藏后**三指同时按压屏幕**即可重新显示 30 秒（再次自动隐藏），点悬浮球或打开菜单会重新计时；隐藏只影响球本身，自动识别和点击继续工作。
 
 ## 配置说明（config.json）
 
@@ -110,7 +111,10 @@ bash scripts/build.sh
 | `detectImageOnlyButtons` | true | 广告层内纯图片跳过按钮的结构识别（角落 + 小尺寸 + 可交互） |
 | `positionFreeRuleMatch` | true | 已采集规则在文本仍匹配时忽略保存的坐标，用于满屏乱跑的跳过按钮；false 则要求位置一致 |
 | `scoreThreshold` | 5 | 自动点击阈值；文本 3 + 广告类名 3 = 6；文本 3 + 倒计时 2 = 5；广告层 3 + 角落 1 + 小按钮 1 = 5（纯图片按钮）；已采集规则 5 |
-| `scanIntervalMs` | 250 | 扫描间隔毫秒 |
+| `scanIntervalMs` | 250 | 快扫间隔毫秒（有广告层/候选时） |
+| `idleScanIntervalMs` | 1200 | 空闲扫描间隔毫秒（2 秒内无广告层/候选时自动降频；v0.3.1+） |
+| `ballAutoHideSeconds` | 30 | 悬浮球显示多少秒后自动隐藏（0 = 不自动隐藏；隐藏期间识别/点击照常运行） |
+| `ballRevealSeconds` | 30 | 三指同时按压屏幕呼出悬浮球后显示多少秒 |
 | `stableDuration` | 0.15 | 同一候选需连续稳定可见的时长（略小于扫描间隔，下一轮扫描即可点击） |
 | `userTouchQuiet` | 1.5 | 用户真实触摸后的静默时长 |
 | `launchTouchQuiet` | 0.5 | 冷启动 / 回到前台后的静默时长（开屏广告紧随启动出现，只需避开启动瞬间） |
@@ -153,7 +157,7 @@ bash scripts/build.sh
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `realtouch=builtin` / `waitCountdown` / `semanticFallback`）、`RealTouch diagnostics`、`Built-in real touch enabled`、`real touch: window=... hit=... target=... sendEvent=... direct=...`、`RealTouch tap dispatched` / `RealTouch tap finished` / `RealTouch tap did not finish`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`。
+- 常用事件：`started`（含 `clickMode` / `realtouch=builtin` / `waitCountdown` / `semanticFallback`）、`RealTouch diagnostics`、`Built-in real touch enabled`、`real touch: window=... hit=... target=... sendEvent=... direct=...`、`scan interval -> 250ms (ad signal)` / `idle`（扫描频率切换，DEBUG）、`floating ball auto-hidden` / `floating ball shown`、`three-finger press: revealing floating ball for 30s`、`RealTouch tap dispatched` / `RealTouch tap finished` / `RealTouch tap did not finish`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`。
 
 ## 兼容性与限制
 

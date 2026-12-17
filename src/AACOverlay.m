@@ -88,6 +88,8 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
 
 @property (nonatomic, strong) AACOverlayWindow *ballWindow;
 @property (nonatomic, strong) UIButton *ballButton;
+@property (nonatomic, assign) BOOL ballVisible;
+@property (nonatomic, assign) NSInteger ballHideGeneration;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, assign) NSInteger toastGeneration;
 @property (nonatomic, assign) CGPoint panStartCenter;
@@ -201,6 +203,79 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     [root.view addSubview:toast];
     self.toastLabel = toast;
     [self ensureOnTop];
+    [self revealBallForSeconds:0.0];
+}
+
+#pragma mark - Floating ball visibility (auto-hide + three-finger reveal)
+
+- (void)scheduleBallHideAfter:(NSTimeInterval)delay generation:(NSInteger)generation {
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(MAX(0.1, delay) * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        AACOverlay *strongSelf = weakSelf;
+        if (!strongSelf || strongSelf.ballHideGeneration != generation || !strongSelf.ballVisible) {
+            return;
+        }
+        if (strongSelf.capturing || strongSelf.isBusy) {
+            // Do not hide the ball while the user has a menu / the teaching panel open.
+            [strongSelf scheduleBallHideAfter:2.0 generation:generation];
+            return;
+        }
+        [strongSelf hideBall];
+    });
+}
+
+- (void)revealBallForSeconds:(NSTimeInterval)seconds {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self revealBallForSeconds:seconds];
+        });
+        return;
+    }
+    if (!self.ballWindow || !self.ballButton) {
+        return;
+    }
+    if (![self.config boolForKey:@"showFloatingBall"]) {
+        return;
+    }
+    BOOL wasHidden = !self.ballVisible;
+    self.ballButton.hidden = NO;
+    self.ballWindow.interactiveView = self.ballButton;
+    self.ballVisible = YES;
+    self.ballHideGeneration++;
+    NSInteger generation = self.ballHideGeneration;
+    if (wasHidden) {
+        AACLogI(@"floating ball shown");
+    }
+    NSTimeInterval hideAfter = seconds > 0.0 ? seconds : MAX(0.0, [self.config doubleForKey:@"ballAutoHideSeconds"]);
+    if (hideAfter > 0.0) {
+        [self scheduleBallHideAfter:hideAfter generation:generation];
+    }
+}
+
+- (void)revealBall {
+    [self revealBallForSeconds:0.0];
+}
+
+- (void)hideBall {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self hideBall];
+        });
+        return;
+    }
+    if (!self.ballWindow || !self.ballButton) {
+        return;
+    }
+    if (self.capturing || self.isBusy) {
+        return;
+    }
+    self.ballHideGeneration++;
+    self.ballVisible = NO;
+    self.ballButton.hidden = YES;
+    self.ballWindow.interactiveView = nil;
+    AACLogI(@"floating ball auto-hidden (three-finger press reveals it for %.0fs)",
+            MAX(1.0, [self.config doubleForKey:@"ballRevealSeconds"]));
 }
 
 - (void)ensureOnTop {
@@ -353,6 +428,7 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     if (self.isBusy) {
         return;
     }
+    [self revealBall]; // interacting with the ball restarts the 30s auto-hide window
     UIViewController *root = self.ballWindow.rootViewController;
     if (!root) {
         return;
@@ -566,6 +642,7 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
         [restore makeKeyAndVisible];
     }
     [self ensureOnTop];
+    [self revealBall];
     AACLogI(@"teach mode cancelled");
     [self showToast:@"已取消采集"];
 }

@@ -20,4 +20,13 @@
 /// (some splash-ad SDKs use their own UIWindow at UIWindowLevelAlert + N).
 - (void)ensureOnTop;
 
+/// Shows the floating ball and (re)starts the auto-hide countdown (ballAutoHideSeconds; <=0 = never hide).
+- (void)revealBall;
+/// Shows the floating ball for `seconds` (three-finger press reveals it for ballRevealSeconds);
+/// passes through to revealBall when seconds <= 0.
+- (void)revealBallForSeconds:(NSTimeInterval)seconds;
+/// Hides only the floating ball; detection/scanning keeps running. No-op while a menu or the
+/// teaching panel is open.
+- (void)hideBall;
+
 @end

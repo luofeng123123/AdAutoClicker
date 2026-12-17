@@ -59,6 +59,13 @@
 
         @"scoreThreshold": @5,
         @"scanIntervalMs": @250,
+        // v0.3.1 adaptive scanning: when no candidate and no ad layer is seen for 2s, scan this
+        // slowly instead of every scanIntervalMs (cuts idle CPU/battery ~6x).
+        @"idleScanIntervalMs": @1200,
+        // Floating ball auto-hides after this many seconds (0 = never). A three-finger press
+        // shows it again for ballRevealSeconds; touching the ball restarts the countdown.
+        @"ballAutoHideSeconds": @30,
+        @"ballRevealSeconds": @30,
         // Slightly below one scan interval, so the first tap lands on the very next tick.
         @"stableDuration": @0.15,
         // Extra random 0..N ms wait after the candidate becomes stable, so the tap timing is not constant.
