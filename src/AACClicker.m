@@ -1,6 +1,7 @@
 #import "AACClicker.h"
 #import "AACLogger.h"
 #import "AACUtil.h"
+#import "AACRealTouch.h"
 #import <objc/message.h>
 #import <objc/runtime.h>
 #import <string.h>
@@ -8,40 +9,21 @@
 @implementation AACClicker
 
 + (BOOL)isTouchSynthAvailable {
-    return [self sharedSynthesizer] != nil;
-}
-
-+ (id)sharedSynthesizer {
-    Class synthClass = NSClassFromString(@"TSTouchSynthesizer");
-    if (!synthClass) {
-        return nil;
-    }
-    SEL sharedSelector = NSSelectorFromString(@"sharedSynthesizer");
-    if (![synthClass respondsToSelector:sharedSelector]) {
-        return nil;
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-    return [(id)synthClass performSelector:sharedSelector];
-#pragma clang diagnostic pop
+    // v0.3.0: real-touch synthesis is built into this dylib (AACRealTouch); libTouchSynth.dylib
+    // is no longer required or called.
+    return [AACRealTouch isAvailable];
 }
 
 + (void)enableTouchSynthVerboseLogging {
-    static BOOL attempted = NO;
-    if (attempted) {
+    static BOOL logged = NO;
+    if (logged) {
         return;
     }
-    attempted = YES;
-    id synthesizer = [self sharedSynthesizer];
-    if (!synthesizer) {
-        return;
-    }
-    SEL setter = NSSelectorFromString(@"setVerboseLogging:");
-    if ([synthesizer respondsToSelector:setter]) {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(synthesizer, setter, YES);
-        AACLogI(@"TouchSynth verbose logging enabled; [TouchSynth] lines now show the hit view and delivery path");
+    logged = YES;
+    if ([self isTouchSynthAvailable]) {
+        AACLogI(@"Built-in real touch enabled (v0.3.0); libTouchSynth.dylib is not required");
     } else {
-        AACLogD(@"TouchSynth verbose logging setter not available");
+        AACLogE(@"Built-in real touch unavailable on this iOS build; falling back to UIControl events");
     }
 }
 
@@ -71,9 +53,9 @@
         if (wantsTouchSynth && [self isTouchSynthAvailable]) {
             NSInteger variant = (step == AACClickStrategyTouchSynthRetap) ? 1 : 0;
             if ([self tapWithTouchSynthOnView:view variant:variant]) {
-                return variant == 0 ? @"touchsynth" : @"touchsynth-retap";
+                return variant == 0 ? @"realtouch" : @"realtouch-retap";
             }
-            AACLogE(@"TouchSynth tap could not be dispatched at strategy step %ld", (long)step);
+            AACLogE(@"RealTouch tap could not be dispatched at strategy step %ld", (long)step);
             return @"";
         }
         if (step == AACClickStrategyTouchSynthRetap) {
@@ -93,7 +75,7 @@
     return [self invokeSemanticCloseFromView:view];
 }
 
-/// Original control-event path: used when TouchSynth is not loaded (clickMode=auto) or
+/// Original control-event path: used when built-in real touch is unavailable (clickMode=auto) or
 /// clickMode=control. Non-UIControl candidates climb to a button-sized clickable ancestor only.
 + (NSString *)legacyControlClickOnView:(UIView *)view allowGestureFallback:(BOOL)allowGestureFallback {
     BOOL isControl = [view isKindOfClass:[UIControl class]];
@@ -919,31 +901,11 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     return invokedAny ? @"semantic" : @"";
 }
 
-#pragma mark - TouchSynth (optional external libTouchSynth.dylib)
+#pragma mark - Built-in real touch (AACRealTouch; no external libTouchSynth.dylib needed)
 
-/// Tells TouchSynth to ignore our floating-ball window during hit-testing, so a skip button that
-/// happens to sit underneath the ball still receives the synthesized tap (instead of opening our menu).
-+ (void)excludeOverlayFromSynthesizer:(id)synthesizer {
-    SEL setExcluded = NSSelectorFromString(@"setExcludedView:");
-    if (![synthesizer respondsToSelector:setExcluded]) {
-        return;
-    }
-    UIWindow *overlayWindow = nil;
-    for (UIWindow *window in [UIApplication sharedApplication].windows) {
-        if (window.tag == 0x41414301) { // AACOverlay ball window tag
-            overlayWindow = window;
-            break;
-        }
-    }
-    if (!overlayWindow) {
-        return;
-    }
-    void (*setFunction)(id, SEL, id) = (void (*)(id, SEL, id))objc_msgSend;
-    setFunction(synthesizer, setExcluded, overlayWindow);
-}
-
-/// Calls TSTouchSynthesizer.sharedSynthesizer through the ObjC runtime (screen coordinates).
-/// Weakly coupled on purpose: no link-time dependency, never bundled or redistributed with this project.
+/// Taps the visible part of the view with the built-in touch synthesizer: a full began -> 60-150ms
+/// press -> ended touch delivered through -[UIWindow sendEvent:], i.e. the same UIKit event
+/// pipeline a finger goes through, targeted at the view's own window.
 ///
 /// Anti-detection details:
 /// - a human-like press duration (60-150 ms, randomized) instead of an instantaneous tap;
@@ -951,19 +913,9 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
 ///   pixel-identical to the geometric center;
 /// - variant 1 (retap) deliberately uses another part of the target instead of repeating the point.
 + (BOOL)tapWithTouchSynthOnView:(UIView *)view variant:(NSInteger)variant {
-    id synthesizer = [self sharedSynthesizer];
-    if (!synthesizer) {
+    if (![self isTouchSynthAvailable]) {
         return NO;
     }
-    [self enableTouchSynthVerboseLogging];
-    [self excludeOverlayFromSynthesizer:synthesizer];
-    SEL tapSelector = NSSelectorFromString(@"tapAtPoint:");
-    SEL timedTapSelector = NSSelectorFromString(@"tapAtPoint:duration:completion:");
-    BOOL hasTimedTap = [synthesizer respondsToSelector:timedTapSelector];
-    if (!hasTimedTap && ![synthesizer respondsToSelector:tapSelector]) {
-        return NO;
-    }
-
     UIWindow *window = view.window;
     if (!window) {
         return NO;
@@ -1021,53 +973,34 @@ static NSInteger AACSemanticSelectorPriority(NSString *selectorName) {
     // Randomized press duration: 0.06s - 0.15s, typical of a human thumb tap.
     NSTimeInterval duration = 0.06 + (NSTimeInterval)arc4random_uniform(91) / 1000.0;
 
-    // TouchSynth runs the gesture asynchronously on the main queue; log the outcome so a blocked
-    // point (nothing under it / gesture cancelled) is visible in the log instead of looking like a click.
+    // The tap runs asynchronously on the main queue (began now, ended after the press duration);
+    // log the outcome so a cancelled tap is visible in the log instead of looking like a click.
     CGPoint logPoint = screenPoint;
     void (^completion)(BOOL) = ^(BOOL finished) {
         if (finished) {
-            AACLogD(@"TouchSynth tap finished at (%.1f, %.1f)", logPoint.x, logPoint.y);
+            AACLogD(@"RealTouch tap finished at (%.1f, %.1f)", logPoint.x, logPoint.y);
         } else {
-            AACLogE(@"TouchSynth tap did not finish (cancelled or no hit view) at (%.1f, %.1f)",
+            AACLogE(@"RealTouch tap did not finish (cancelled or window gone) at (%.1f, %.1f)",
                     logPoint.x, logPoint.y);
         }
     };
 
-    @try {
-        if (hasTimedTap) {
-            void (*tapFunction)(id, SEL, CGPoint, NSTimeInterval, id) =
-                (void (*)(id, SEL, CGPoint, NSTimeInterval, id))objc_msgSend;
-            tapFunction(synthesizer, timedTapSelector, screenPoint, duration, [completion copy]);
-        } else {
-            void (*tapFunction)(id, SEL, CGPoint) = (void (*)(id, SEL, CGPoint))objc_msgSend;
-            tapFunction(synthesizer, tapSelector, screenPoint);
-        }
-    } @catch (NSException *exception) {
-        AACLogE(@"TouchSynth tap exception: %@", exception.reason);
+    if (![AACRealTouch tapInWindow:window
+                           atPoint:windowPoint
+                          duration:duration
+                        completion:[completion copy]]) {
+        AACLogE(@"RealTouch tap could not be dispatched at screen (%.1f, %.1f) on %@",
+                screenPoint.x, screenPoint.y, NSStringFromClass([view class]));
         return NO;
     }
-    AACLogI(@"TouchSynth tap dispatched at screen (%.1f, %.1f) duration=%.3fs variant=%ld on %@",
+    AACLogI(@"RealTouch tap dispatched at screen (%.1f, %.1f) duration=%.3fs variant=%ld on %@",
             screenPoint.x, screenPoint.y, duration, (long)variant, NSStringFromClass([view class]));
     return YES;
 }
 
-/// Logs whether TouchSynth's private UIKit hooks exist on this iOS build (diagnostics only).
+/// Logs the built-in synthesizer's private-UIKit diagnostics on this iOS build.
 + (void)logTouchSynthDiagnostics {
-    Class synthClass = NSClassFromString(@"TSTouchSynthesizer");
-    if (!synthClass) {
-        return;
-    }
-    SEL diagSelector = NSSelectorFromString(@"runtimeDiagnostics");
-    if (![synthClass respondsToSelector:diagSelector]) {
-        return;
-    }
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Warc-performSelector-leaks"
-    id result = [(id)synthClass performSelector:diagSelector];
-#pragma clang diagnostic pop
-    if ([result isKindOfClass:[NSDictionary class]]) {
-        AACLogI(@"TouchSynth diagnostics: %@", result);
-    }
+    [AACRealTouch logDiagnostics];
 }
 
 #pragma mark - Gesture invocation helpers

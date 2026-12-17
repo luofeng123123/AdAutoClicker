@@ -1,8 +1,8 @@
 #import <UIKit/UIKit.h>
 
 /// Escalating click strategies tried in order when the previous one did not dismiss the ad:
-/// 0 = TouchSynth screen tap on the resolved text leaf
-/// 1 = TouchSynth screen tap on an alternate point inside the target
+/// 0 = built-in real touch (AACRealTouch, began -> press -> ended through [window sendEvent:]) on the resolved text leaf
+/// 1 = built-in real touch on an alternate point inside the target
 /// 2 = response chain: hit-test at the target point -> ancestor UIControl events / tap gesture targets
 /// 3 = gesture feed: synthesize a UITouch and feed it to the non-system gesture recognizers on the
 ///     hit view's ancestor chain (their own state machine computes the real tap location)
@@ -20,13 +20,14 @@ typedef NS_ENUM(NSInteger, AACClickStrategyStep) {
 
 @interface AACClicker : NSObject
 
-/// YES when an external libTouchSynth.dylib (TSTouchSynthesizer) is loaded in this process.
+/// YES when the built-in real-touch synthesizer (AACRealTouch, v0.3.0+) can create private
+/// UITouch/UITouchesEvent objects on this iOS build. No external libTouchSynth.dylib is needed.
 + (BOOL)isTouchSynthAvailable;
 
-/// Writes TouchSynth.runtimeDiagnostics() to the plugin log (no-op when TouchSynth is absent).
+/// Writes AACRealTouch's private-UIKit diagnostics to the plugin log.
 + (void)logTouchSynthDiagnostics;
 
-/// Turns on TouchSynth's own verbose logging (NSLog "[TouchSynth] ...") once, when available.
+/// Logs once whether the built-in real-touch path is available (kept for callers from v0.1.x).
 + (void)enableTouchSynthVerboseLogging;
 
 /// YES when the hit-test ancestor chain of the target contains an enabled UIControl (for such
@@ -40,10 +41,11 @@ typedef NS_ENUM(NSInteger, AACClickStrategyStep) {
 + (BOOL)preferGestureFeedAtView:(UIView *)view;
 
 /// Dispatches a click on the main thread using the given strategy step (see AACClickStrategyStep).
-/// clickMode: "auto" (TouchSynth if loaded, otherwise control events), "touchsynth" (same as auto),
-///            "control" (always sendActionsForControlEvents:, never TouchSynth).
-/// Returns the mechanism actually used: "touchsynth", "touchsynth-retap", "control-chain",
-/// "gesture-chain", "semantic", "control", "gesture", or "" when nothing could be dispatched.
+/// clickMode: "auto" (built-in real touch when available, otherwise control events), "touchsynth" (same as auto),
+///            "control" (always sendActionsForControlEvents:, never real touch).
+/// Returns the mechanism actually used: "realtouch", "realtouch-retap", "control-chain",
+/// "gesture-chain", "gesture-feed", "direct-touch", "semantic", "control", "gesture",
+/// or "" when nothing could be dispatched.
 + (NSString *)performClickOnView:(UIView *)view
                     strategyStep:(NSInteger)step
             allowGestureFallback:(BOOL)allowGestureFallback

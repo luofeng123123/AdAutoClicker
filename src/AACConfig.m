@@ -51,7 +51,7 @@
         @"enableGestureFallback": @NO,
         // Structural detection of image-only skip buttons inside a recognised ad layer.
         @"detectImageOnlyButtons": @YES,
-        // "auto": use TouchSynth real touches when libTouchSynth.dylib is loaded, else control events.
+        // "auto": use the built-in real-touch synthesizer (v0.3.0+, no external dylib), else control events.
         // "touchsynth": same as auto. "control": always send UIControl events (legacy, easier to detect).
         @"clickMode": @"auto",
         // When a taught rule's text matches, ignore its saved position (roaming skip buttons).

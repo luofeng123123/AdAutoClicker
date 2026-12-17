@@ -173,25 +173,24 @@ static UIView *AACTopLevelContainer(UIView *view) {
     [[NSRunLoop mainRunLoop] addTimer:self.timer forMode:NSRunLoopCommonModes];
 
     NSString *version = [NSBundle mainBundle].infoDictionary[@"CFBundleShortVersionString"] ?: @"?";
-    BOOL touchSynthReady = [AACClicker isTouchSynthAvailable];
+    BOOL realTouchReady = [AACClicker isTouchSynthAvailable];
     NSString *clickMode = [self.config stringForKey:@"clickMode"];
     if (clickMode.length == 0) {
         clickMode = @"auto";
     }
-    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ touchsynth=%@ gestureFallback=%@ imageOnlyDetection=%@ waitCountdown=%@ semanticFallback=%@",
+    AACLogI(@"AdAutoClicker started: bundle=%@ v%@ auto=%@ scoreThreshold=%.0f clickMode=%@ realtouch=%@ gestureFallback=%@ imageOnlyDetection=%@ waitCountdown=%@ semanticFallback=%@",
             bundleId, version,
             [self.config boolForKey:@"autoClickEnabled"] ? @"ON" : @"OBSERVE",
             [self.config doubleForKey:@"scoreThreshold"],
             clickMode,
-            touchSynthReady ? @"YES" : @"NO",
+            realTouchReady ? @"builtin" : @"NO",
             [self.config boolForKey:@"enableGestureFallback"] ? @"YES" : @"NO",
             [self.config boolForKey:@"detectImageOnlyButtons"] ? @"YES" : @"NO",
             [self.config boolForKey:@"waitCountdownBeforeClick"] ? @"YES" : @"NO",
             [self.config boolForKey:@"enableSemanticFallback"] ? @"YES" : @"NO");
-    if (!touchSynthReady) {
-        AACLogI(@"hint: TouchSynth is NOT loaded; inject libTouchSynth.dylib together with "
-                @"AdAutoClicker.dylib in TrollFools to enable real-touch clicks "
-                @"(non-UIControl skip views such as GDT splash can only be tapped with TouchSynth)");
+    if (!realTouchReady) {
+        AACLogE(@"hint: built-in real touch is unavailable on this iOS build (private UITouch/"
+                @"UITouchesEvent layout changed); clicks fall back to UIControl events");
     }
     [AACClicker logTouchSynthDiagnostics];
     [AACClicker enableTouchSynthVerboseLogging];
@@ -491,9 +490,9 @@ static UIView *AACTopLevelContainer(UIView *view) {
                                           clickMode:clickMode];
     }
     if (mechanism.length == 0) {
-        AACLogD(@"click not dispatched: %@ (step=%ld countdown=%ld clickMode=%@ touchsynth=%@)",
+        AACLogD(@"click not dispatched: %@ (step=%ld countdown=%ld clickMode=%@ realtouch=%@)",
                 clickKey, (long)step, (long)clickCountdown, clickMode,
-                [AACClicker isTouchSynthAvailable] ? @"YES" : @"NO");
+                [AACClicker isTouchSynthAvailable] ? @"builtin" : @"NO");
         if (rule) {
             [self markRuleFailure:rule];
         }
@@ -675,7 +674,7 @@ static UIView *AACTopLevelContainer(UIView *view) {
     // strategy runs while the splash ad is still up.
     NSTimeInterval verifyDelay = MAX(0.3, [self.config doubleForKey:@"verifyDelay"]);
     BOOL slowDismissPossible = (step == AACClickStrategyTouchSynth &&
-                                [mechanism isEqualToString:@"touchsynth"] &&
+                                [mechanism isEqualToString:@"realtouch"] &&
                                 [AACClicker targetChainHasEnabledControl:clickedView]);
     if (round == 0 && slowDismissPossible && verifyDelay > firstVerifyDelay + 0.05) {
         AACLogD(@"verify: still visible %.1fs after click, re-checking at %.1fs",
@@ -707,11 +706,10 @@ static UIView *AACTopLevelContainer(UIView *view) {
     AACLogD(@"verify failed: control still visible (%@) method=%@ step=%ld countdown=%ld",
             clickKey, mechanism, (long)step, (long)clickCountdown);
     if ([mechanism isEqualToString:@"control"] && ![AACClicker isTouchSynthAvailable]) {
-        // Typical symptom of anti-automation: the ad SDK ignores/fakes a synthetic control event
-        // and pops another ad layer. A real UITouch chain (TouchSynth) is needed for those apps.
-        AACLogE(@"hint: click was sent as a bare UIControl event (no TouchSynth loaded); "
-                @"install libTouchSynth.dylib and inject it together with AdAutoClicker.dylib "
-                @"to use a real touch event chain");
+        // Should only happen on an iOS build where the built-in synthetic touch cannot be built:
+        // the click was a bare UIControl event, which ad SDKs can flag as non-human.
+        AACLogE(@"hint: click was sent as a bare UIControl event because built-in real touch is "
+                @"unavailable; real touches are needed for anti-automation detection");
     }
     if (rule) {
         [self markRuleFailure:rule];
