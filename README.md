@@ -6,7 +6,8 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
 
 ## 功能
 
-- 悬浮球菜单：采集目标按钮（教学）、开关自动点击、查看日志、分享配置/规则/日志、清空本 App 规则；v0.3.1 起悬浮球显示 30 秒后自动隐藏（不影响识别/点击），**三指同时按压屏幕**可再次呼出 30 秒，点悬浮球或进入菜单会重新计时（`ballAutoHideSeconds` / `ballRevealSeconds` 可调，设为 0 关闭自动隐藏）
+- 悬浮球菜单：采集目标按钮（教学）、定时坐标点击（抓取坐标）、开关自动点击、查看日志、分享配置/规则/日志、清空本 App 规则；v0.3.1 起悬浮球显示 30 秒后自动隐藏（不影响识别/点击），**三指同时按压屏幕**可再次呼出 30 秒，点悬浮球或进入菜单会重新计时（`ballAutoHideSeconds` / `ballRevealSeconds` 可调，设为 0 关闭自动隐藏）
+- 定时坐标点击（v0.4.0+，人工兜底，严格按设置执行）：悬浮球菜单“定时坐标点击”里可抓取任意屏幕位置并设置“延迟秒数 + 触发时机”，进入前台（冷启动或从后台回来）后按各项自己的延迟到点用内置真实触摸点一下该坐标，**不做任何自动识别/修正**；每项可选“每次进入前台”或“仅冷启动一次”，可添加多个不同位置、不同延迟的项（例如 2.0s 点第一层广告右上角、4.5s 点第二层广告右下角）。坐标按竖屏屏幕宽高归一化保存（`x/y` 0–1），换机型不偏；抓取界面有全屏十字准星 + 坐标实时显示 + 2pt 步进微调，已有项可重新抓取位置、改延迟、切换触发时机、停用/启用、删除或清空。观察模式（`autoClickEnabled=false`）下不执行；从菜单保存时会自动开启自动点击。适用于原生识别不到的按钮、以及小程序/WebView 里的开屏广告（需实测 WebView 是否接受合成触摸，日志 `coord tap fire: ... hit=` 可看到点到的视图）
 - 悬浮球/教学窗口层级：基础为 `UIWindowLevelAlert + 1000`，并在每次扫描、窗口变为可见时取当前最高 App 窗口（排除系统键盘/文本窗口）再 +100，自动盖住穿山甲/优量汇等用独立 `UIWindow` 展示的开屏广告；教学窗口始终比悬浮球再高 100
 - 扫描所有可见 App 窗口（排除插件自己的悬浮球/教学窗口，以及 `UITextEffectsWindow`、键盘等系统窗口），按评分挑选广告里的关闭/跳过控件
 - 教学采集（v0.1.5+）：在点击位置对所有 App 窗口自上而下做 hitTest，跳过系统窗口（旧版会误把 `UITextEffectsWindow` 当目标，采出整屏 `UIWindow` 的废规则）；拒绝把 `UIWindow`/窗口根视图/整屏空白当成按钮，点偏时提示“这里不是按钮，请点在跳过/关闭按钮上重试”；加载 `rules.json` 时自动丢弃 `controlClass` 为 `UIWindow` 的旧废规则并记日志
@@ -43,7 +44,7 @@ iOS 16.6 / TrollStore / TrollFools 原位注入的广告弹窗自动点击插件
    ├─ AACMatcher.{h,m}           # 文本/类名/倒计时/广告层/结构/规则评分
    ├─ AACClicker.{h,m}           # 分级点击策略、手势喂入/触摸直投/语义兜底
    ├─ AACRealTouch.{h,m}         # 内置真实触摸合成（UITouch/UITouchesEvent + sendEvent）
-   ├─ AACOverlay.{h,m}           # 悬浮球、教学窗口、菜单、日志页
+   ├─ AACOverlay.{h,m}           # 悬浮球、教学窗口、坐标抓取与定时坐标点击菜单、日志页
    ├─ AACLogger.{h,m}            # 文件日志 + NSLog + os_log
    └─ AACUtil.{h,m}              # 文本归一化、祖先链、相对坐标等工具
 ```
@@ -91,7 +92,8 @@ bash scripts/build.sh
 1. **观察**：默认 `autoClickEnabled=false`。打开有广告的 App，日志会记录 `candidate` / `would-click`（分数、类名、文本、相对坐标、命中原因）；没有候选时每 2 秒记录一次各窗口的广告层判断（`no candidate; windows: ... adLayer=0/1 cta=.. mark=.. skip=.. countdown=..`），不会点击。
 2. **自动**：开启自动点击后，广告出现时插件自己判断广告层并定位跳过/关闭控件，日志出现 `candidate` → `CLICK method=...` → `verify OK`；关掉一层后若又弹新层，会记 `NEW layer` 并继续点击新层按钮。
 3. **采集（可选兜底）**：若某个特殊控件自动识别不到，再点悬浮球 → “采集目标按钮（教学）”→ 点该按钮 → 确认保存，规则作为 +5 分信号参与匹配。
-4. 悬浮球菜单可随时切回观察模式、查看日志、分享文件或清空规则。悬浮球可拖动，位置记在宿主 App 的 `NSUserDefaults`。悬浮球启动约 30 秒后自动隐藏；隐藏后**三指同时按压屏幕**即可重新显示 30 秒（再次自动隐藏），点悬浮球或打开菜单会重新计时；隐藏只影响球本身，自动识别和点击继续工作。
+4. **定时坐标点击（可选兜底，v0.4.0+）**：点悬浮球 → “定时坐标点击（抓取坐标）”→ “新增：抓取坐标”，趁广告还在屏幕上时点/拖动十字准星对准跳过按钮（底部显示坐标，可用 ◀▶▲▼ 每次 2 点微调）→ “确定” → 输入延迟秒数并选择“保存：每次进入前台”或“保存：仅冷启动一次”。之后每次进入前台（按所选触发时机）到点会在该位置用真实触摸点一下；日志出现 `coord tap scheduled` → `coord tap fire: ... window=... hit=...` → `coord tap finished`。多个广告层就再新增几项，例如 2.0s 点右上、4.5s 点右下。点菜单里已有项可重新抓取位置、修改延迟、切换触发时机、停用/启用或删除；点错了随时改。
+5. 悬浮球菜单可随时切回观察模式、查看日志、分享文件或清空规则。悬浮球可拖动，位置记在宿主 App 的 `NSUserDefaults`。悬浮球启动约 30 秒后自动隐藏；隐藏后**三指同时按压屏幕**即可重新显示 30 秒（再次自动隐藏），点悬浮球或打开菜单会重新计时；隐藏只影响球本身，自动识别和点击继续工作。
 
 ## 配置说明（config.json）
 
@@ -115,6 +117,7 @@ bash scripts/build.sh
 | `idleScanIntervalMs` | 1200 | 空闲扫描间隔毫秒（2 秒内无广告层/候选时自动降频；v0.3.1+） |
 | `ballAutoHideSeconds` | 30 | 悬浮球显示多少秒后自动隐藏（0 = 不自动隐藏；隐藏期间识别/点击照常运行） |
 | `ballRevealSeconds` | 30 | 三指同时按压屏幕呼出悬浮球后显示多少秒 |
+| `coordTaps` | `[]` | 定时坐标点击项数组，每项 `{x, y, delaySeconds, trigger, enabled, label}`（v0.4.0+）；通常用悬浮球菜单抓取生成，也可手动编辑，见下方示例 |
 | `stableDuration` | 0.15 | 同一候选需连续稳定可见的时长（略小于扫描间隔，下一轮扫描即可点击） |
 | `userTouchQuiet` | 1.5 | 用户真实触摸后的静默时长 |
 | `launchTouchQuiet` | 0.5 | 冷启动 / 回到前台后的静默时长（开屏广告紧随启动出现，只需避开启动瞬间） |
@@ -152,17 +155,46 @@ bash scripts/build.sh
 
 匹配时要求：类名一致、`a11yId`（非空时）一致、父级类名链命中 ≥60%、VC 类（非空时）一致、文本兼容（支持“跳过 3”与“跳过”这种倒计时变化）、相对位置与尺寸误差 ≤0.12。
 
+`coordTaps` 存在 `config.json` 里，是人工设置的定时坐标点击数组：
+
+```json
+"coordTaps": [
+  {
+    "label": "2.00s @ (0.900, 0.060)",
+    "x": 0.900, "y": 0.060,
+    "xPt": 351.0, "yPt": 50.4,
+    "delaySeconds": 2.0,
+    "trigger": "foreground",
+    "enabled": true,
+    "createdAt": 1790000000
+  },
+  {
+    "label": "4.50s @ (0.800, 0.930)",
+    "x": 0.800, "y": 0.930,
+    "xPt": 312.0, "yPt": 781.2,
+    "delaySeconds": 4.5,
+    "trigger": "launch",
+    "enabled": true
+  }
+]
+```
+
+- `x`/`y`：相对竖屏屏幕宽高的归一化坐标（0–1），`xPt`/`yPt` 仅记录抓取时的原始点供日志核对。
+- `delaySeconds`：从 App 变为前台激活（`UIApplicationDidBecomeActiveNotification`）开始计时的秒数，0–600，可填小数；多个项各自的延迟互不影响（到点顺序执行，不叠加等待）。
+- `trigger`：`foreground` = 每次进入前台（冷启动 + 从后台返回）都执行；`launch` = 仅进程冷启动后的第一次激活执行。默认 `foreground`，缺省 `enabled` 视为 true。
+- 执行条件：App 处于前台 Active、`autoClickEnabled=true`、悬浮球菜单/教学/抓取界面未打开；不做文本识别、倒计时等待、随机抖动、冷却或校验，完全按设置执行；切到后台会取消本次尚未到点的项。
+
 ## 日志
 
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `realtouch=builtin` / `waitCountdown` / `semanticFallback`）、`RealTouch diagnostics`、`Built-in real touch enabled`、`real touch: window=... hit=... target=... sendEvent=... direct=...`、`scan interval -> 250ms (ad signal)` / `idle`（扫描频率切换，DEBUG）、`floating ball auto-hidden` / `floating ball shown`、`three-finger press: revealing floating ball for 30s`、`RealTouch tap dispatched` / `RealTouch tap finished` / `RealTouch tap did not finish`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`。
+- 常用事件：`started`（含 `clickMode` / `realtouch=builtin` / `waitCountdown` / `semanticFallback`）、`RealTouch diagnostics`、`Built-in real touch enabled`、`real touch: window=... hit=... target=... sendEvent=... direct=...`、`scan interval -> 250ms (ad signal)` / `idle`（扫描频率切换，DEBUG）、`floating ball auto-hidden` / `floating ball shown`、`three-finger press: revealing floating ball for 30s`、`RealTouch tap dispatched` / `RealTouch tap finished` / `RealTouch tap did not finish`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`；定时坐标点击：`coord tap saved/updated #N: delay=... trigger=... point=(...)`、`coord taps updated` / `coord tap #N deleted` / `coord tap #N changed`、`coord grab started` / `coord grab cancelled`、`coord tap scheduled (activation #N): delay=... trigger=...`、`coord tap fire: ... window=... hit=...`、`coord tap finished: finished=1`、`coord tap skipped: observation mode (autoClickEnabled=NO)` / `no tappable window` / `floating-ball menu / panel is open`。
 
 ## 兼容性与限制
 
 - 目标环境：iOS 14.0–16.6.1 / 17.0（TrollStore 支持范围），重点适配 iOS 16.6；arm64 / arm64e。
-- 只能自动识别/点击 UIKit 视图树里的控件：纯图片按钮靠“广告层 + 角落 + 小尺寸”结构识别（无文字、位于左上角或面积过大的按钮识别不到）。WebView 内广告、Flutter、React Native、Unity、Cocos 等自绘画面、系统 SpringBoard 弹窗目前无法处理（Vision OCR 视觉兜底尚未实现，可按日志中的窗口上下文确认是否属于这类）。
+- 只能自动识别/点击 UIKit 视图树里的控件：纯图片按钮靠“广告层 + 角落 + 小尺寸”结构识别（无文字、位于左上角或面积过大的按钮识别不到）。WebView 内广告、Flutter、React Native、Unity、Cocos 等自绘画面、系统 SpringBoard 弹窗目前无法自动识别（Vision OCR 视觉兜底尚未实现，可按日志中的窗口上下文确认是否属于这类）；这类画面可尝试“定时坐标点击”人工兜底，但它依赖 WebView/引擎接受 `[window sendEvent:]` 投递的合成触摸，是否生效需按 `coord tap fire: ... hit=` 日志与真机表现判断。
 - SwiftUI 的类名通常被混淆，自动信号弱，主要依赖教学采集。
 - 插件只拥有宿主 App 原有的权限与沙盒，数据无法跨 App 共享，每个 App 需要采集一次。
 - TrollFools 注入会在进程内多出动态库与 `LC_LOAD_DYLIB`，风控严格的 App 可能检测到并闪退或限制功能；请勿注入银行、支付、带反作弊的竞技游戏等。
@@ -182,5 +214,6 @@ bash scripts/build.sh
 | 点掉一层广告后又弹一层，日志 `CLICK method=control` 且 `realtouch=NO` | 广告 SDK 判定为机器点击。确认 `started` 行是否 `realtouch=builtin`；若为 `NO`，检查 `RealTouch diagnostics` 里哪个 `touch.*` 或 `event.*` 为 0 并把日志发给开发者；`CLICK` 应为 `method=realtouch` 而非 `method=control` |
 | 提示“规则连续失败已停用” | 这是 v0.1.1–v0.1.5 的行为，v0.1.6 起规则不再自动停用，失败只告警并换随机落点/时长重试。旧版若只剩 `controlClass` 为 `UIWindow`、`rawText` 为空、`relFrame` 为 `[0,0,1,1]` 的规则，那是教学采偏的废规则，v0.1.5+ 启动时会自动丢弃。若升级后仍有点不掉的情况：`verify failed: control still visible` 看 `CLICK method=` 是否 `control`（应为 `realtouch`）；`verify: same candidate still present after click` 表示同一层内按钮还在，查看 `CLICK` 的类名/文本/坐标是否点对；连续多层广告会记 `NEW layer` 并继续点新层 |
 | 升级 v0.3.0 后启动 `realtouch=NO` | 内置真实触摸依赖私有 UIKit 字段，当前 iOS 版本布局不同；此时自动退回 `UIControl` 事件（`method=control`）仍能点常见按钮，把 `RealTouch diagnostics` 日志发给开发者适配 |
+| 定时坐标点击不生效 | 依次看日志：保存后应有 `coord tap saved #N: ...`；进入前台应有 `coord tap scheduled (activation #N)`；到点应有 `coord tap fire: ... window=... hit=...`。若只有 `coord tap skipped: observation mode` 说明是观察模式（菜单保存时会自动开启自动点击，检查 `autoClickEnabled`）；`no tappable window at ...` 说明该坐标没有可点窗口；`coord tap fire` 有但没点掉广告就核对抓取的坐标/延迟是否对准，或点菜单里已有项“重新抓取位置” |
 | 注入后 App 闪退 | 在 TrollFools 里移除本插件确认恢复；该 App 可能不适合注入，或需要换用解密后的 TrollStore 版本 |
 | App 更新后失效 | 正常现象，重新用 TrollFools 注入 dylib，已有规则保留 |

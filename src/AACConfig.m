@@ -66,6 +66,12 @@
         // shows it again for ballRevealSeconds; touching the ball restarts the countdown.
         @"ballAutoHideSeconds": @30,
         @"ballRevealSeconds": @30,
+        // Manual timed coordinate taps (v0.4.0). Each item:
+        // { "x": 0..1, "y": 0..1, "delaySeconds": 2.5, "trigger": "foreground" | "launch",
+        //   "enabled": true, "label": "...", "createdAt": ... }
+        // x/y are normalized to the portrait screen size. Configured via the floating-ball menu
+        // (coordinate grabber); multiple items let one app tap several ad layers at different times.
+        @"coordTaps": @[],
         // Slightly below one scan interval, so the first tap lands on the very next tick.
         @"stableDuration": @0.15,
         // Extra random 0..N ms wait after the candidate becomes stable, so the tap timing is not constant.

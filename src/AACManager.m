@@ -4,6 +4,7 @@
 #import "AACScanner.h"
 #import "AACMatch.h"
 #import "AACClicker.h"
+#import "AACRealTouch.h"
 #import "AACOverlay.h"
 #import "AACUtil.h"
 #import <UIKit/UIKit.h>
@@ -81,6 +82,15 @@ static UIView *AACTopLevelContainer(UIView *view) {
     return (node.superview == root) ? node : root;
 }
 
+/// Clamps a config coordinate (normalized 0..1) to a valid unit value.
+static double AACUnitCoordValue(id value) {
+    double number = [value respondsToSelector:@selector(doubleValue)] ? [value doubleValue] : 0.0;
+    if (!isfinite(number)) {
+        number = 0.0;
+    }
+    return MAX(0.0, MIN(1.0, number));
+}
+
 @interface AACManager () <AACOverlayDelegate>
 @property (nonatomic, assign) BOOL started;
 @property (nonatomic, copy) NSString *bundleId;
@@ -93,6 +103,10 @@ static UIView *AACTopLevelContainer(UIView *view) {
 @property (nonatomic, assign) NSTimeInterval lastAdSignalTime;
 @property (nonatomic, copy) NSString *overlayCandidateKey;
 @property (nonatomic, assign) NSTimeInterval lastThreeFingerRevealTime;
+// Manual timed coordinate taps (config "coordTaps"): each app activation re-schedules every
+// enabled item; the generation counter cancels pending taps when the app leaves the foreground.
+@property (nonatomic, assign) NSInteger activationCount;
+@property (nonatomic, assign) NSInteger coordTapGeneration;
 
 @property (nonatomic, assign) NSTimeInterval lastUserTouch;
 @property (nonatomic, assign) NSTimeInterval lastClickTime;
@@ -298,6 +312,179 @@ static UIView *AACTopLevelContainer(UIView *view) {
     [self.overlay revealBallForSeconds:seconds];
 }
 
+#pragma mark - Manual timed coordinate taps (config "coordTaps")
+
+- (NSArray<NSDictionary *> *)coordTapItems {
+    NSArray *raw = [self.config arrayForKey:@"coordTaps"];
+    NSMutableArray<NSDictionary *> *items = [NSMutableArray array];
+    for (id object in raw) {
+        if ([object isKindOfClass:[NSDictionary class]]) {
+            [items addObject:(NSDictionary *)object];
+        }
+    }
+    return items;
+}
+
+- (void)cancelPendingCoordTaps {
+    self.coordTapGeneration += 1;
+}
+
+/// Re-schedules every enabled coordinate tap for this activation. Items run strictly as configured
+/// (their own delay from the moment the app becomes active, no jitter and no detection checks);
+/// "launch" items only run on the first activation of the process, "foreground" items every time.
+- (void)scheduleCoordTapsForActivation:(NSInteger)activation {
+    self.coordTapGeneration += 1;
+    NSInteger generation = self.coordTapGeneration;
+    if (!self.started) {
+        return;
+    }
+    NSArray<NSDictionary *> *items = [self coordTapItems];
+    if (items.count == 0) {
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    for (NSDictionary *item in items) {
+        id enabledValue = item[@"enabled"];
+        BOOL enabled = enabledValue ? [enabledValue boolValue] : YES;
+        if (!enabled) {
+            continue;
+        }
+        NSString *trigger = [item[@"trigger"] isKindOfClass:[NSString class]] ? item[@"trigger"] : @"foreground";
+        if ([trigger isEqualToString:@"launch"] && activation > 1) {
+            continue;
+        }
+        if (![item[@"x"] respondsToSelector:@selector(doubleValue)] || ![item[@"y"] respondsToSelector:@selector(doubleValue)]) {
+            AACLogE(@"coord tap skipped: item has no numeric x/y: %@", item);
+            continue;
+        }
+        double delay = 0.0;
+        id delayValue = item[@"delaySeconds"];
+        if ([delayValue respondsToSelector:@selector(doubleValue)]) {
+            delay = [delayValue doubleValue];
+        }
+        if (!isfinite(delay) || delay < 0.0) {
+            delay = 0.0;
+        }
+        if (delay > 3600.0) {
+            delay = 3600.0;
+        }
+        double nx = AACUnitCoordValue(item[@"x"]);
+        double ny = AACUnitCoordValue(item[@"y"]);
+        AACLogI(@"coord tap scheduled (activation #%ld): delay=%.2fs trigger=%@ point=(%.3f, %.3f)",
+                (long)activation, delay, trigger, nx, ny);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            AACManager *strongSelf = weakSelf;
+            if (!strongSelf || strongSelf.coordTapGeneration != generation) {
+                return; // cancelled (app left the foreground) or superseded by a newer activation
+            }
+            [strongSelf fireCoordTap:item activation:activation];
+        });
+    }
+}
+
+- (NSArray<UIWindow *> *)coordTapWindowsTopFirst {
+    NSArray<UIWindow *> *windows = [UIApplication sharedApplication].windows;
+    NSMutableArray<NSNumber *> *order = [NSMutableArray arrayWithCapacity:windows.count];
+    for (NSUInteger i = 0; i < windows.count; i++) {
+        [order addObject:@(i)];
+    }
+    [order sortUsingComparator:^NSComparisonResult(NSNumber *a, NSNumber *b) {
+        UIWindow *wa = windows[a.unsignedIntegerValue];
+        UIWindow *wb = windows[b.unsignedIntegerValue];
+        if (wa.windowLevel != wb.windowLevel) {
+            return wa.windowLevel > wb.windowLevel ? NSOrderedAscending : NSOrderedDescending;
+        }
+        // -windows is back-to-front; a higher index is closer to the front.
+        if (a.unsignedIntegerValue != b.unsignedIntegerValue) {
+            return a.unsignedIntegerValue > b.unsignedIntegerValue ? NSOrderedAscending : NSOrderedDescending;
+        }
+        return NSOrderedSame;
+    }];
+    NSMutableArray<UIWindow *> *result = [NSMutableArray arrayWithCapacity:windows.count];
+    for (NSNumber *index in order) {
+        UIWindow *window = windows[index.unsignedIntegerValue];
+        if (!window || window.hidden || window.alpha < 0.05) {
+            continue;
+        }
+        if (window.bounds.size.width < 1.0 || window.bounds.size.height < 1.0) {
+            continue;
+        }
+        [result addObject:window];
+    }
+    return result;
+}
+
+- (void)fireCoordTap:(NSDictionary *)item activation:(NSInteger)activation {
+    if (!self.started) {
+        return;
+    }
+    double nx = AACUnitCoordValue(item[@"x"]);
+    double ny = AACUnitCoordValue(item[@"y"]);
+    double delay = [item[@"delaySeconds"] respondsToSelector:@selector(doubleValue)] ? [item[@"delaySeconds"] doubleValue] : 0.0;
+    NSString *trigger = [item[@"trigger"] isKindOfClass:[NSString class]] ? item[@"trigger"] : @"foreground";
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState != UIApplicationStateActive) {
+        AACLogI(@"coord tap cancelled: app is not active");
+        return;
+    }
+    if ([self.overlay isBusy]) {
+        AACLogI(@"coord tap skipped: floating-ball menu / panel is open");
+        return;
+    }
+    if (![self.config boolForKey:@"autoClickEnabled"]) {
+        AACLogI(@"coord tap skipped: observation mode (autoClickEnabled=NO)");
+        return;
+    }
+    if (![AACRealTouch isAvailable]) {
+        AACLogE(@"coord tap: built-in real touch unavailable on this iOS build");
+        return;
+    }
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    if (screenSize.width < 1.0 || screenSize.height < 1.0) {
+        AACLogE(@"coord tap skipped: invalid screen bounds");
+        return;
+    }
+    CGPoint screenPoint = CGPointMake(nx * screenSize.width, ny * screenSize.height);
+
+    UIWindow *targetWindow = nil;
+    UIView *hitView = nil;
+    CGPoint pointInWindow = CGPointZero;
+    for (UIWindow *window in [self coordTapWindowsTopFirst]) {
+        if (AACIsOwnOverlayWindow(window) || AACIsSystemChromeWindow(window)) {
+            continue;
+        }
+        CGPoint point = CGPointZero;
+        @try {
+            point = [window convertPoint:screenPoint fromWindow:nil];
+        } @catch (NSException *exception) {
+            continue;
+        }
+        if (!CGRectContainsPoint(window.bounds, point)) {
+            continue;
+        }
+        UIView *hit = [window hitTest:point withEvent:nil];
+        if (!hit || hit == window) {
+            continue;
+        }
+        targetWindow = window;
+        hitView = hit;
+        pointInWindow = point;
+        break;
+    }
+    if (!targetWindow || !hitView) {
+        AACLogE(@"coord tap: no tappable window at (%.3f, %.3f) -> screen (%.1f, %.1f); skipped",
+                nx, ny, screenPoint.x, screenPoint.y);
+        return;
+    }
+    AACLogI(@"coord tap fire: activation #%ld delay=%.2fs trigger=%@ point=(%.3f, %.3f) screen=(%.1f, %.1f) window=%@ hit=%@",
+            (long)activation, delay, trigger, nx, ny, screenPoint.x, screenPoint.y,
+            NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]));
+    [AACRealTouch tapInWindow:targetWindow atPoint:pointInWindow duration:0.08 completion:^(BOOL finished) {
+        AACLogI(@"coord tap finished: finished=%d point=(%.3f, %.3f) window=%@ hit=%@",
+                finished, nx, ny, NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]));
+    }];
+}
+
 - (void)installSendEventHook {
     static BOOL installed = NO;
     if (installed) {
@@ -324,15 +511,19 @@ static UIView *AACTopLevelContainer(UIView *view) {
     self.lastAdSignalTime = CACurrentMediaTime();
     [self startTimerWithInterval:[self fastScanInterval]];
     [self scheduleImmediateTick];
+    self.activationCount += 1;
+    [self scheduleCoordTapsForActivation:self.activationCount];
 }
 
 - (void)appWillResignActive:(NSNotification *)notification {
     [self resetPending];
+    [self cancelPendingCoordTaps];
     [self stopTimer]; // no scanning while the app is not active
 }
 
 - (void)appDidEnterBackground:(NSNotification *)notification {
     [self resetPending];
+    [self cancelPendingCoordTaps];
     [self stopTimer];
 }
 

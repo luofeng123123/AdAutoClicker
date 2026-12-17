@@ -8,12 +8,15 @@
 - (void)overlayDidRequestClearRules:(AACOverlay *)overlay;
 @end
 
+/// YES for windows owned by this tweak (floating ball, teaching panel, coordinate grabber).
+BOOL AACIsOwnOverlayWindow(UIWindow *window);
+
 @interface AACOverlay : NSObject
 
 - (instancetype)initWithConfig:(AACConfig *)config delegate:(id<AACOverlayDelegate>)delegate;
 /// Creates the floating-window UI. Safe to call once on the main thread.
 - (void)install;
-/// YES while teaching or while one of our own panels is presented.
+/// YES while teaching, while the coordinate grabber is open, or while one of our own panels is presented.
 - (BOOL)isBusy;
 - (void)showToast:(NSString *)text;
 /// Raises the floating-ball / teach windows above every visible app window

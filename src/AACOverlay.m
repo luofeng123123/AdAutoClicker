@@ -5,6 +5,7 @@
 
 static const NSInteger kAACBallWindowTag = 0x41414301;
 static const NSInteger kAACTeachWindowTag = 0x41414302;
+static const NSInteger kAACCoordGrabWindowTag = 0x41414303;
 // Start well above UIWindowLevelAlert: many splash-ad SDKs put their ad in a
 // separate UIWindow at UIWindowLevelAlert + 1 ... + N, which used to cover the ball.
 // UIWindowLevelAlert is an extern const (not usable in a static initializer), so use literals:
@@ -13,6 +14,17 @@ static const CGFloat kAACBaseBallLevel = 3000.0;
 static const CGFloat kAACBaseTeachLevel = 3100.0;
 // Ignore UIKit-internal windows with absurd levels (e.g. keyboard/text-effects) when measuring.
 static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
+
+BOOL AACIsOwnOverlayWindow(UIWindow *window) {
+    if (!window) {
+        return NO;
+    }
+    NSInteger tag = window.tag;
+    if (tag == kAACBallWindowTag || tag == kAACTeachWindowTag || tag == kAACCoordGrabWindowTag) {
+        return YES;
+    }
+    return [NSStringFromClass([window class]) hasPrefix:@"AAC"];
+}
 
 #pragma mark - Overlay window (pass-through except the floating button)
 
@@ -102,6 +114,27 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
 @property (nonatomic, strong) UILabel *teachLabel;
 @property (nonatomic, strong) UIButton *teachCancelButton;
 @property (nonatomic, weak) UIWindow *previousKeyWindow;
+
+// Coordinate grabber (manual timed coordinate taps).
+@property (nonatomic, assign) BOOL grabbing;
+@property (nonatomic, strong) UIWindow *grabWindow;
+@property (nonatomic, strong) UIViewController *grabRootController;
+@property (nonatomic, strong) UIView *grabBanner;
+@property (nonatomic, strong) UILabel *grabHintLabel;
+@property (nonatomic, strong) UIButton *grabCancelButton;
+@property (nonatomic, strong) UIView *grabCrosshairView;
+@property (nonatomic, strong) UIView *grabHLine;
+@property (nonatomic, strong) UIView *grabVLine;
+@property (nonatomic, strong) UIView *grabRing;
+@property (nonatomic, strong) UIView *grabPanel;
+@property (nonatomic, strong) UILabel *grabCoordLabel;
+@property (nonatomic, strong) UIButton *grabConfirmButton;
+@property (nonatomic, strong) NSArray<UIButton *> *grabNudgeButtons;
+@property (nonatomic, assign) CGPoint grabPoint;
+@property (nonatomic, assign) CGPoint grabNormalizedPoint;
+@property (nonatomic, assign) CGPoint grabScreenPoint;
+@property (nonatomic, assign) NSInteger grabEditingIndex;
+@property (nonatomic, assign) double lastCoordDelay;
 @end
 
 @implementation AACOverlay
@@ -111,6 +144,7 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     if (self) {
         _config = config;
         _delegate = delegate;
+        _lastCoordDelay = 2.5;
     }
     return self;
 }
@@ -294,16 +328,10 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
         if (!window || window.hidden || window.alpha < 0.05) {
             continue;
         }
-        if (window == self.ballWindow || window == self.teachWindow) {
+        if (window == self.ballWindow || window == self.teachWindow || window == self.grabWindow) {
             continue;
         }
-        if (window.tag == kAACBallWindowTag || window.tag == kAACTeachWindowTag) {
-            continue;
-        }
-        if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
-            continue;
-        }
-        if (AACIsSystemChromeWindow(window)) {
+        if (AACIsOwnOverlayWindow(window) || AACIsSystemChromeWindow(window)) {
             continue;
         }
         if (window.windowLevel > kAACTrackedMaxAppLevel) {
@@ -323,6 +351,12 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
         CGFloat teachLevel = ballLevel + 100.0;
         if (fabs(self.teachWindow.windowLevel - teachLevel) > 0.5) {
             self.teachWindow.windowLevel = teachLevel;
+        }
+    }
+    if (self.grabWindow) {
+        CGFloat grabLevel = ballLevel + 100.0;
+        if (fabs(self.grabWindow.windowLevel - grabLevel) > 0.5) {
+            self.grabWindow.windowLevel = grabLevel;
         }
     }
 }
@@ -375,7 +409,7 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
 }
 
 - (BOOL)isBusy {
-    if (self.capturing) {
+    if (self.capturing || self.grabbing) {
         return YES;
     }
     return self.ballWindow.rootViewController.presentedViewController != nil;
@@ -443,6 +477,16 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     [sheet addAction:[UIAlertAction actionWithTitle:@"采集目标按钮（教学）" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [weakSelf beginTeach];
+        });
+    }]];
+
+    NSInteger coordCount = (NSInteger)[self coordTapItems].count;
+    NSString *coordTitle = coordCount > 0
+        ? [NSString stringWithFormat:@"定时坐标点击（%ld 项）", (long)coordCount]
+        : @"定时坐标点击（抓取坐标）";
+    [sheet addAction:[UIAlertAction actionWithTitle:coordTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf showCoordTapMenu];
         });
     }]];
 
@@ -550,6 +594,670 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     [self presentController:alert];
 }
 
+#pragma mark - Timed coordinate taps (manual, user-configured)
+
+- (NSMutableArray<NSMutableDictionary *> *)coordTapItems {
+    NSArray *raw = [self.config arrayForKey:@"coordTaps"];
+    NSMutableArray<NSMutableDictionary *> *items = [NSMutableArray array];
+    for (id object in raw) {
+        if ([object isKindOfClass:[NSDictionary class]]) {
+            [items addObject:[(NSDictionary *)object mutableCopy]];
+        }
+    }
+    return items;
+}
+
+- (void)saveCoordTapItems:(NSArray *)items {
+    [self.config setObject:[items copy] forKey:@"coordTaps"];
+}
+
+- (NSString *)coordTriggerTitle:(id)trigger {
+    return [trigger isKindOfClass:[NSString class]] && [trigger isEqualToString:@"launch"] ? @"仅冷启动一次" : @"每次进入前台";
+}
+
+- (NSString *)coordItemSummary:(NSDictionary *)item index:(NSInteger)index {
+    double delay = [item[@"delaySeconds"] doubleValue];
+    double x = [item[@"x"] doubleValue];
+    double y = [item[@"y"] doubleValue];
+    BOOL enabled = item[@"enabled"] ? [item[@"enabled"] boolValue] : YES;
+    return [NSString stringWithFormat:@"%ld) %.2fs · (%.3f, %.3f) · %@%@",
+            (long)(index + 1), delay, x, y, [self coordTriggerTitle:item[@"trigger"]],
+            enabled ? @"" : @" · 已停用"];
+}
+
+- (void)showCoordTapMenu {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:@"定时坐标点击"
+                                                                   message:@"进入前台后按各自延迟到点点击；观察模式下不执行。点已有项可修改位置/延迟或删除。"
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:@"新增：抓取坐标" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf beginCoordGrabEditingIndex:-1];
+        });
+    }]];
+    for (NSUInteger i = 0; i < items.count; i++) {
+        NSString *title = [self coordItemSummary:items[i] index:(NSInteger)i];
+        [sheet addAction:[UIAlertAction actionWithTitle:title style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf showCoordItemMenuAtIndex:(NSInteger)i];
+            });
+        }]];
+    }
+    if (items.count > 0) {
+        NSString *clearTitle = [NSString stringWithFormat:@"清空全部（%lu 项）", (unsigned long)items.count];
+        [sheet addAction:[UIAlertAction actionWithTitle:clearTitle style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf confirmClearCoordTaps];
+            });
+        }]];
+    }
+    [sheet addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    if (sheet.popoverPresentationController) {
+        sheet.popoverPresentationController.sourceView = self.ballButton;
+        sheet.popoverPresentationController.sourceRect = self.ballButton.bounds;
+    }
+    [self presentController:sheet];
+}
+
+- (void)showCoordItemMenuAtIndex:(NSInteger)index {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    if (index < 0 || index >= (NSInteger)items.count) {
+        return;
+    }
+    NSMutableDictionary *item = items[(NSUInteger)index];
+    double delay = [item[@"delaySeconds"] doubleValue];
+    double x = [item[@"x"] doubleValue];
+    double y = [item[@"y"] doubleValue];
+    BOOL enabled = item[@"enabled"] ? [item[@"enabled"] boolValue] : YES;
+    NSString *trigger = [item[@"trigger"] isKindOfClass:[NSString class]] ? item[@"trigger"] : @"foreground";
+    NSString *message = [NSString stringWithFormat:@"位置：(%.3f, %.3f)（屏幕 %.0f%%, %.0f%%）\n延迟：%.2f 秒\n触发：%@\n状态：%@",
+                         x, y, x * 100.0, y * 100.0, delay, [self coordTriggerTitle:trigger],
+                         enabled ? @"已启用" : @"已停用"];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:[NSString stringWithFormat:@"第 %ld 项", (long)(index + 1)]
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    NSInteger idx = index;
+    [alert addAction:[UIAlertAction actionWithTitle:@"重新抓取位置" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf beginCoordGrabEditingIndex:idx];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"修改延迟秒数…" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf promptCoordDelayForIndex:idx];
+        });
+    }]];
+    BOOL isLaunch = [trigger isEqualToString:@"launch"];
+    NSString *toggleTriggerTitle = [NSString stringWithFormat:@"触发时机改为：%@", isLaunch ? @"每次进入前台" : @"仅冷启动一次"];
+    [alert addAction:[UIAlertAction actionWithTitle:toggleTriggerTitle style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf mutateCoordTapAtIndex:idx block:^(NSMutableDictionary *mutableItem) {
+                NSString *current = [mutableItem[@"trigger"] isEqualToString:@"launch"] ? @"launch" : @"foreground";
+                mutableItem[@"trigger"] = [current isEqualToString:@"launch"] ? @"foreground" : @"launch";
+            } toast:@"已切换触发时机"];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:(enabled ? @"停用此项" : @"启用此项") style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf mutateCoordTapAtIndex:idx block:^(NSMutableDictionary *mutableItem) {
+                BOOL current = mutableItem[@"enabled"] ? [mutableItem[@"enabled"] boolValue] : YES;
+                mutableItem[@"enabled"] = @(!current);
+            } toast:(enabled ? @"已停用该项" : @"已启用该项")];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"删除此项" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf deleteCoordTapAtIndex:idx];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentController:alert];
+}
+
+- (void)mutateCoordTapAtIndex:(NSInteger)index
+                        block:(void (^)(NSMutableDictionary *item))block
+                        toast:(NSString *)toast {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    if (index < 0 || index >= (NSInteger)items.count || !block) {
+        return;
+    }
+    block(items[(NSUInteger)index]);
+    [self saveCoordTapItems:items];
+    AACLogI(@"coord tap #%ld changed: delay=%.2fs trigger=%@ point=(%.3f, %.3f) enabled=%d",
+            (long)(index + 1), [items[(NSUInteger)index][@"delaySeconds"] doubleValue],
+            [self coordTriggerTitle:items[(NSUInteger)index][@"trigger"]],
+            [items[(NSUInteger)index][@"x"] doubleValue], [items[(NSUInteger)index][@"y"] doubleValue],
+            items[(NSUInteger)index][@"enabled"] ? [items[(NSUInteger)index][@"enabled"] boolValue] : YES);
+    if (toast.length > 0) {
+        [self showToast:toast];
+    }
+}
+
+- (void)deleteCoordTapAtIndex:(NSInteger)index {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    if (index < 0 || index >= (NSInteger)items.count) {
+        return;
+    }
+    [items removeObjectAtIndex:(NSUInteger)index];
+    [self saveCoordTapItems:items];
+    AACLogI(@"coord tap #%ld deleted; %lu remaining", (long)(index + 1), (unsigned long)items.count);
+    [self showToast:@"已删除该坐标项"];
+}
+
+- (void)promptCoordDelayForIndex:(NSInteger)index {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    if (index < 0 || index >= (NSInteger)items.count) {
+        return;
+    }
+    double current = MAX(0.0, [items[(NSUInteger)index][@"delaySeconds"] doubleValue]);
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"修改延迟秒数"
+                                                                   message:@"进入前台后等待多少秒执行（0–600，可填小数）"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.keyboardType = UIKeyboardTypeDecimalPad;
+        textField.text = [NSString stringWithFormat:@"%.2f", current];
+    }];
+    UIWindow *restoreKeyWindow = [self makeBallWindowKeyForTextAlert];
+    __weak typeof(self) weakSelf = self;
+    UITextField *delayField = alert.textFields.firstObject;
+    NSInteger idx = index;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *text = delayField.text ?: @"";
+        text = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        double value = [text doubleValue];
+        if (text.length == 0 || !(value >= 0.0 && value <= 600.0)) {
+            [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+            [weakSelf showToast:@"延迟需在 0–600 秒之间"];
+            return;
+        }
+        [weakSelf mutateCoordTapAtIndex:idx block:^(NSMutableDictionary *item) {
+            item[@"delaySeconds"] = @(value);
+        } toast:@"已修改延迟"];
+        [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+    }]];
+    [self presentController:alert];
+}
+
+- (void)confirmClearCoordTaps {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    if (items.count == 0) {
+        [self showToast:@"没有坐标点击项"];
+        return;
+    }
+    NSString *message = [NSString stringWithFormat:@"会删除全部 %lu 个定时坐标点击项，教学规则和配置不受影响。",
+                         (unsigned long)items.count];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清空坐标点击？"
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清空" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        AACOverlay *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf saveCoordTapItems:@[]];
+        AACLogI(@"all coord taps cleared");
+        [strongSelf showToast:@"坐标点击已清空"];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentController:alert];
+}
+
+#pragma mark Coordinate grabber
+
+- (void)beginCoordGrabEditingIndex:(NSInteger)index {
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self beginCoordGrabEditingIndex:index];
+        });
+        return;
+    }
+    if (self.grabbing || self.capturing || !self.ballWindow) {
+        return;
+    }
+    if (!self.grabWindow) {
+        [self buildGrabWindow];
+    }
+    self.grabbing = YES;
+    self.grabEditingIndex = index;
+    self.previousKeyWindow = [UIApplication sharedApplication].keyWindow;
+    [self ensureOnTop];
+    CGRect bounds = self.grabRootController.view.bounds;
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = self.grabWindow.bounds;
+    }
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = [UIScreen mainScreen].bounds;
+    }
+    CGPoint start = CGPointMake(bounds.size.width * 0.5, bounds.size.height * 0.5);
+    if (index >= 0) {
+        NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+        if (index < (NSInteger)items.count) {
+            NSDictionary *item = items[(NSUInteger)index];
+            start = CGPointMake([item[@"x"] doubleValue] * bounds.size.width,
+                                [item[@"y"] doubleValue] * bounds.size.height);
+        }
+    }
+    self.grabPoint = start;
+    [self layoutGrabWindow];
+    [self.grabWindow makeKeyAndVisible];
+    [self layoutGrabWindow];
+    [self updateGrabCrosshair];
+    AACLogI(@"coord grab started (editing=%ld)", (long)index);
+}
+
+- (void)buildGrabWindow {
+    UIWindow *window = nil;
+    if (self.ballWindow.windowScene) {
+        window = [[UIWindow alloc] initWithWindowScene:self.ballWindow.windowScene];
+    } else {
+        window = [[UIWindow alloc] initWithFrame:[UIScreen mainScreen].bounds];
+    }
+    window.tag = kAACCoordGrabWindowTag;
+    window.windowLevel = kAACBaseTeachLevel;
+    window.backgroundColor = [UIColor clearColor];
+
+    UIViewController *root = [[UIViewController alloc] init];
+    root.view.backgroundColor = [UIColor clearColor];
+    window.rootViewController = root;
+
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(grabTapped:)];
+    tap.delegate = self;
+    [root.view addGestureRecognizer:tap];
+    UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(grabPanned:)];
+    pan.delegate = self;
+    pan.minimumNumberOfTouches = 1;
+    pan.maximumNumberOfTouches = 1;
+    [root.view addGestureRecognizer:pan];
+
+    // Full-screen crosshair lines + ring at the selected point, so the target stays visible even
+    // while a finger is still on the screen.
+    UIView *crosshair = [[UIView alloc] initWithFrame:CGRectZero];
+    crosshair.userInteractionEnabled = NO;
+    crosshair.backgroundColor = [UIColor clearColor];
+    [root.view addSubview:crosshair];
+
+    UIView *hLine = [[UIView alloc] initWithFrame:CGRectZero];
+    hLine.userInteractionEnabled = NO;
+    hLine.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    hLine.layer.shadowColor = [UIColor blackColor].CGColor;
+    hLine.layer.shadowOpacity = 0.9;
+    hLine.layer.shadowRadius = 1.0;
+    hLine.layer.shadowOffset = CGSizeZero;
+    [crosshair addSubview:hLine];
+
+    UIView *vLine = [[UIView alloc] initWithFrame:CGRectZero];
+    vLine.userInteractionEnabled = NO;
+    vLine.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.95];
+    vLine.layer.shadowColor = [UIColor blackColor].CGColor;
+    vLine.layer.shadowOpacity = 0.9;
+    vLine.layer.shadowRadius = 1.0;
+    vLine.layer.shadowOffset = CGSizeZero;
+    [crosshair addSubview:vLine];
+
+    UIView *ring = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 30.0, 30.0)];
+    ring.userInteractionEnabled = NO;
+    ring.backgroundColor = [UIColor clearColor];
+    ring.layer.borderWidth = 2.0;
+    ring.layer.borderColor = [UIColor colorWithRed:1.0 green:0.86 blue:0.2 alpha:1.0].CGColor;
+    ring.layer.cornerRadius = 15.0;
+    ring.layer.shadowColor = [UIColor blackColor].CGColor;
+    ring.layer.shadowOpacity = 0.9;
+    ring.layer.shadowRadius = 2.0;
+    ring.layer.shadowOffset = CGSizeZero;
+    [crosshair addSubview:ring];
+
+    UIView *banner = [[UIView alloc] initWithFrame:CGRectZero];
+    banner.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.84];
+    banner.layer.cornerRadius = 12.0;
+    banner.userInteractionEnabled = YES;
+
+    UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
+    hint.text = @"抓取坐标：点屏幕或拖动十字准星，对准广告跳过按钮";
+    hint.textColor = [UIColor whiteColor];
+    hint.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    hint.adjustsFontSizeToFitWidth = YES;
+    hint.minimumScaleFactor = 0.75;
+
+    UIButton *cancel = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cancel setTitle:@"取消" forState:UIControlStateNormal];
+    [cancel setTitleColor:[UIColor colorWithRed:1.0 green:0.56 blue:0.5 alpha:1.0] forState:UIControlStateNormal];
+    cancel.titleLabel.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    [cancel addTarget:self action:@selector(cancelCoordGrab) forControlEvents:UIControlEventTouchUpInside];
+
+    [banner addSubview:hint];
+    [banner addSubview:cancel];
+    [root.view addSubview:banner];
+
+    UIView *panel = [[UIView alloc] initWithFrame:CGRectZero];
+    panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.86];
+    panel.layer.cornerRadius = 12.0;
+    panel.userInteractionEnabled = YES;
+
+    UILabel *coordLabel = [[UILabel alloc] initWithFrame:CGRectZero];
+    coordLabel.textColor = [UIColor whiteColor];
+    coordLabel.font = [UIFont monospacedDigitSystemFontOfSize:13.0 weight:UIFontWeightSemibold];
+    coordLabel.textAlignment = NSTextAlignmentCenter;
+    coordLabel.adjustsFontSizeToFitWidth = YES;
+    coordLabel.minimumScaleFactor = 0.7;
+    coordLabel.text = @"x=0.0  y=0.0  (0.000, 0.000)";
+
+    NSArray<NSString *> *titles = @[@"◀", @"▶", @"▲", @"▼"];
+    NSMutableArray<UIButton *> *nudges = [NSMutableArray array];
+    for (NSUInteger i = 0; i < titles.count; i++) {
+        UIButton *button = [UIButton buttonWithType:UIButtonTypeSystem];
+        [button setTitle:titles[i] forState:UIControlStateNormal];
+        [button setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+        button.titleLabel.font = [UIFont systemFontOfSize:14.0 weight:UIFontWeightSemibold];
+        button.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+        button.layer.cornerRadius = 8.0;
+        button.tag = (NSInteger)(i + 1);
+        [button addTarget:self action:@selector(grabNudgeTapped:) forControlEvents:UIControlEventTouchUpInside];
+        [panel addSubview:button];
+        [nudges addObject:button];
+    }
+
+    UIButton *confirm = [UIButton buttonWithType:UIButtonTypeSystem];
+    [confirm setTitle:@"确定" forState:UIControlStateNormal];
+    [confirm setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
+    confirm.titleLabel.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightBold];
+    confirm.backgroundColor = [UIColor colorWithRed:0.16 green:0.62 blue:0.42 alpha:1.0];
+    confirm.layer.cornerRadius = 9.0;
+    [confirm addTarget:self action:@selector(grabConfirmTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    [panel addSubview:coordLabel];
+    [panel addSubview:confirm];
+    [root.view addSubview:panel];
+
+    self.grabWindow = window;
+    self.grabRootController = root;
+    self.grabBanner = banner;
+    self.grabHintLabel = hint;
+    self.grabCancelButton = cancel;
+    self.grabCrosshairView = crosshair;
+    self.grabHLine = hLine;
+    self.grabVLine = vLine;
+    self.grabRing = ring;
+    self.grabPanel = panel;
+    self.grabCoordLabel = coordLabel;
+    self.grabConfirmButton = confirm;
+    self.grabNudgeButtons = [nudges copy];
+}
+
+- (void)layoutGrabWindow {
+    if (!self.grabWindow || !self.grabRootController) {
+        return;
+    }
+    CGRect bounds = self.grabWindow.bounds;
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = [UIScreen mainScreen].bounds;
+    }
+    self.grabRootController.view.frame = bounds;
+    self.grabCrosshairView.frame = bounds;
+
+    self.grabBanner.frame = CGRectMake(12.0, 58.0, bounds.size.width - 24.0, 46.0);
+    CGFloat bannerWidth = self.grabBanner.bounds.size.width;
+    self.grabHintLabel.frame = CGRectMake(12.0, 0.0, bannerWidth - 12.0 - 64.0, 46.0);
+    self.grabCancelButton.frame = CGRectMake(bannerWidth - 64.0, 6.0, 56.0, 34.0);
+
+    CGFloat panelWidth = bounds.size.width - 24.0;
+    CGFloat panelHeight = 108.0;
+    self.grabPanel.frame = CGRectMake(12.0, bounds.size.height - panelHeight - 24.0, panelWidth, panelHeight);
+    self.grabCoordLabel.frame = CGRectMake(10.0, 8.0, panelWidth - 20.0, 28.0);
+
+    CGFloat buttonW = 40.0;
+    CGFloat buttonH = 40.0;
+    CGFloat gap = 6.0;
+    CGFloat x = 10.0;
+    for (UIButton *button in self.grabNudgeButtons) {
+        button.frame = CGRectMake(x, 54.0, buttonW, buttonH);
+        x += buttonW + gap;
+    }
+    CGFloat confirmWidth = 84.0;
+    self.grabConfirmButton.frame = CGRectMake(panelWidth - 10.0 - confirmWidth, 54.0, confirmWidth, buttonH);
+}
+
+- (void)updateGrabCrosshair {
+    if (!self.grabWindow || !self.grabRootController) {
+        return;
+    }
+    CGRect bounds = self.grabRootController.view.bounds;
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = self.grabWindow.bounds;
+    }
+    if (bounds.size.width < 1.0 || bounds.size.height < 1.0) {
+        bounds = [UIScreen mainScreen].bounds;
+    }
+    CGPoint point = self.grabPoint;
+    point.x = MAX(0.0, MIN(bounds.size.width, point.x));
+    point.y = MAX(0.0, MIN(bounds.size.height, point.y));
+    self.grabPoint = point;
+
+    self.grabHLine.frame = CGRectMake(0.0, point.y - 0.5, bounds.size.width, 1.0);
+    self.grabVLine.frame = CGRectMake(point.x - 0.5, 0.0, 1.0, bounds.size.height);
+    self.grabRing.center = point;
+
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    if (screenSize.width < 1.0 || screenSize.height < 1.0) {
+        screenSize = bounds.size;
+    }
+    CGPoint screenPoint = point;
+    @try {
+        screenPoint = [self.grabWindow convertPoint:point toWindow:nil];
+    } @catch (NSException *exception) {
+        screenPoint = point;
+    }
+    double nx = MAX(0.0, MIN(1.0, screenPoint.x / screenSize.width));
+    double ny = MAX(0.0, MIN(1.0, screenPoint.y / screenSize.height));
+    self.grabScreenPoint = screenPoint;
+    self.grabNormalizedPoint = CGPointMake(nx, ny);
+    self.grabCoordLabel.text = [NSString stringWithFormat:@"x=%.1f  y=%.1f   (%.3f, %.3f)",
+                                screenPoint.x, screenPoint.y, nx, ny];
+}
+
+- (void)grabTapped:(UITapGestureRecognizer *)recognizer {
+    if (!self.grabbing || !self.grabWindow || !self.grabRootController) {
+        return;
+    }
+    if (recognizer.state != UIGestureRecognizerStateEnded) {
+        return;
+    }
+    self.grabPoint = [recognizer locationInView:self.grabRootController.view];
+    [self updateGrabCrosshair];
+}
+
+- (void)grabPanned:(UIPanGestureRecognizer *)recognizer {
+    if (!self.grabbing || !self.grabWindow || !self.grabRootController) {
+        return;
+    }
+    self.grabPoint = [recognizer locationInView:self.grabRootController.view];
+    [self updateGrabCrosshair];
+}
+
+- (void)grabNudgeTapped:(UIButton *)sender {
+    if (!self.grabbing) {
+        return;
+    }
+    CGFloat step = 2.0;
+    CGPoint point = self.grabPoint;
+    switch (sender.tag) {
+        case 1: point.x -= step; break;
+        case 2: point.x += step; break;
+        case 3: point.y -= step; break;
+        case 4: point.y += step; break;
+        default: break;
+    }
+    self.grabPoint = point;
+    [self updateGrabCrosshair];
+}
+
+- (void)grabConfirmTapped {
+    if (!self.grabbing || !self.grabWindow) {
+        return;
+    }
+    [self updateGrabCrosshair];
+    CGPoint normalized = self.grabNormalizedPoint;
+    CGPoint screenPoint = self.grabScreenPoint;
+    NSInteger editing = self.grabEditingIndex;
+    [self closeCoordGrabWindow];
+    [self promptCoordSaveWithNormalized:normalized screenPoint:screenPoint editingIndex:editing];
+}
+
+- (void)cancelCoordGrab {
+    if (!self.grabbing) {
+        return;
+    }
+    [self closeCoordGrabWindow];
+    AACLogI(@"coord grab cancelled");
+    [self showToast:@"已取消抓取"];
+}
+
+- (void)closeCoordGrabWindow {
+    self.grabbing = NO;
+    self.grabWindow.hidden = YES;
+    UIWindow *restore = self.previousKeyWindow ?: AACFrontmostAppWindow();
+    if (restore) {
+        [restore makeKeyAndVisible];
+    }
+    [self ensureOnTop];
+    [self revealBall];
+}
+
+/// Text-input alerts are presented on the floating-ball window; that window must be key for the
+/// keyboard to appear. Returns the window that was key before, so it can be restored afterwards.
+- (UIWindow *)makeBallWindowKeyForTextAlert {
+    UIWindow *currentKey = [UIApplication sharedApplication].keyWindow;
+    UIWindow *restore = (currentKey && currentKey != self.ballWindow) ? currentKey : nil;
+    if (self.ballWindow) {
+        [self.ballWindow makeKeyAndVisible];
+    }
+    return restore;
+}
+
+- (void)restoreKeyWindowAfterAlert:(UIWindow *)window {
+    if (window && window != self.ballWindow) {
+        [window makeKeyAndVisible];
+    }
+    [self ensureOnTop];
+}
+
+- (void)promptCoordSaveWithNormalized:(CGPoint)normalized
+                          screenPoint:(CGPoint)screenPoint
+                         editingIndex:(NSInteger)index {
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    double defaultDelay = self.lastCoordDelay > 0.0 ? self.lastCoordDelay : 2.5;
+    if (index >= 0 && index < (NSInteger)items.count) {
+        double saved = [items[(NSUInteger)index][@"delaySeconds"] doubleValue];
+        if (saved >= 0.0) {
+            defaultDelay = saved;
+        }
+    }
+    NSString *message = [NSString stringWithFormat:@"位置：屏幕 (%.1f, %.1f)　相对 (%.3f, %.3f)\n输入延迟秒数（进入前台后计时，0–600）：",
+                         screenPoint.x, screenPoint.y, normalized.x, normalized.y];
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:(index >= 0 ? @"修改坐标点击" : @"保存坐标点击")
+                                                                   message:message
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    [alert addTextFieldWithConfigurationHandler:^(UITextField *textField) {
+        textField.keyboardType = UIKeyboardTypeDecimalPad;
+        textField.placeholder = @"延迟秒数，例如 2.5";
+        textField.text = [NSString stringWithFormat:@"%.2f", defaultDelay];
+    }];
+    UIWindow *restoreKeyWindow = [self makeBallWindowKeyForTextAlert];
+    __weak typeof(self) weakSelf = self;
+    UITextField *delayField = alert.textFields.firstObject;
+    NSInteger editingIndex = index;
+    CGPoint norm = normalized;
+    CGPoint screenPt = screenPoint;
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存：每次进入前台" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *text = delayField.text ?: @"";
+        [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf saveCoordTapFromField:text
+                                   trigger:@"foreground"
+                                normalized:norm
+                               screenPoint:screenPt
+                              editingIndex:editingIndex];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"保存：仅冷启动一次" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        NSString *text = delayField.text ?: @"";
+        [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf saveCoordTapFromField:text
+                                   trigger:@"launch"
+                                normalized:norm
+                               screenPoint:screenPt
+                              editingIndex:editingIndex];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"重新抓取" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
+        [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf beginCoordGrabEditingIndex:editingIndex];
+        });
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:^(UIAlertAction *action) {
+        [weakSelf restoreKeyWindowAfterAlert:restoreKeyWindow];
+    }]];
+    [self presentController:alert];
+}
+
+- (void)saveCoordTapFromField:(NSString *)text
+                      trigger:(NSString *)trigger
+                   normalized:(CGPoint)normalized
+                  screenPoint:(CGPoint)screenPoint
+                 editingIndex:(NSInteger)index {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]] ?: @"";
+    double delay = trimmed.length > 0 ? [trimmed doubleValue] : -1.0;
+    if (!(delay >= 0.0 && delay <= 600.0)) {
+        [self showToast:@"延迟需在 0–600 秒之间，请重新输入"];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self promptCoordSaveWithNormalized:normalized screenPoint:screenPoint editingIndex:index];
+        });
+        return;
+    }
+    NSMutableArray<NSMutableDictionary *> *items = [self coordTapItems];
+    NSMutableDictionary *item = [NSMutableDictionary dictionary];
+    item[@"x"] = @(normalized.x);
+    item[@"y"] = @(normalized.y);
+    item[@"xPt"] = @(screenPoint.x);
+    item[@"yPt"] = @(screenPoint.y);
+    item[@"delaySeconds"] = @(delay);
+    item[@"trigger"] = trigger;
+    item[@"enabled"] = @YES;
+    item[@"createdAt"] = @([[NSDate date] timeIntervalSince1970]);
+    item[@"label"] = [NSString stringWithFormat:@"%.2fs @ (%.3f, %.3f)", delay, normalized.x, normalized.y];
+    NSInteger savedIndex = index;
+    if (index >= 0 && index < (NSInteger)items.count) {
+        id oldCreatedAt = items[(NSUInteger)index][@"createdAt"];
+        if (oldCreatedAt) {
+            item[@"createdAt"] = oldCreatedAt;
+        }
+        items[(NSUInteger)index] = item;
+    } else {
+        [items addObject:item];
+        savedIndex = (NSInteger)items.count - 1;
+    }
+    self.lastCoordDelay = delay;
+    [self saveCoordTapItems:items];
+    BOOL wasAutoEnabled = [self.config boolForKey:@"autoClickEnabled"];
+    if (!wasAutoEnabled) {
+        [self.config setObject:@YES forKey:@"autoClickEnabled"];
+    }
+    AACLogI(@"coord tap %@ #%ld: delay=%.2fs trigger=%@ point=(%.3f, %.3f) screen=(%.1f, %.1f) total=%lu",
+            index >= 0 ? @"updated" : @"saved", (long)(savedIndex + 1), delay, trigger,
+            normalized.x, normalized.y, screenPoint.x, screenPoint.y, (unsigned long)items.count);
+    NSString *toast = wasAutoEnabled
+        ? [NSString stringWithFormat:@"已保存：下次进入前台 %.2f 秒后点击", delay]
+        : [NSString stringWithFormat:@"已保存并开启自动点击：下次进入前台 %.2f 秒后点击", delay];
+    [self showToast:toast];
+}
+
 #pragma mark Teach mode
 
 - (void)beginTeach {
@@ -654,6 +1362,12 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
     if (self.teachBanner && [touch.view isDescendantOfView:self.teachBanner]) {
         return NO;
     }
+    if (self.grabBanner && [touch.view isDescendantOfView:self.grabBanner]) {
+        return NO;
+    }
+    if (self.grabPanel && [touch.view isDescendantOfView:self.grabPanel]) {
+        return NO;
+    }
     return YES;
 }
 
@@ -667,10 +1381,7 @@ static const CGFloat kAACTrackedMaxAppLevel = 1000000.0;
         if (window.bounds.size.width < 1.0 || window.bounds.size.height < 1.0) {
             continue;
         }
-        if (window.tag == kAACBallWindowTag || window.tag == kAACTeachWindowTag) {
-            continue;
-        }
-        if ([NSStringFromClass([window class]) hasPrefix:@"AAC"]) {
+        if (AACIsOwnOverlayWindow(window)) {
             continue;
         }
         if (AACIsSystemChromeWindow(window)) {
