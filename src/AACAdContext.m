@@ -81,6 +81,8 @@ static NSString *AACCheapTextForView(UIView *view) {
     NSArray<NSString *> *classKeywords = [config arrayForKey:@"classKeywords"];
     NSArray<NSString *> *ctaPhrases = AACStrongCTAPhrases();
     NSArray<NSString *> *skipPhrases = AACSkipPhrases();
+    NSArray *countdownPatterns = [config arrayForKey:@"countdownPatterns"];
+    BOOL detectCountdownLabels = [config boolForKey:@"detectCountdownLabels"];
 
     NSMutableString *classBlob = [NSMutableString string];
     NSString *windowClass = NSStringFromClass([window class]);
@@ -142,7 +144,8 @@ static NSString *AACCheapTextForView(UIView *view) {
                     }
                 }
             }
-            if (!ctx.hasCountdown && AACTextLooksLikeCountdown(lower)) {
+            if (!ctx.hasCountdown && (AACTextLooksLikeCountdown(lower)
+                                      || (detectCountdownLabels && AACTextMatchesPatterns(text, countdownPatterns)))) {
                 ctx.hasCountdown = YES;
             }
         }

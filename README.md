@@ -93,7 +93,7 @@ bash scripts/build.sh
 2. **自动**：开启自动点击后，广告出现时插件自己判断广告层并定位跳过/关闭控件，日志出现 `candidate` → `CLICK method=...` → `verify OK`；关掉一层后若又弹新层，会记 `NEW layer` 并继续点击新层按钮。
 3. **采集（可选兜底）**：若某个特殊控件自动识别不到，再点悬浮球 → “采集目标按钮（教学）”→ 点该按钮 → 确认保存，规则作为 +5 分信号参与匹配。教学提示条是屏幕中下方的小条（不占顶部、可拖动），不会遮挡右上角/底部的跳过按钮；抓取坐标的提示条同样缩小靠左并可拖动。
 4. **定时坐标点击（可选兜底，v0.4.0+）**：点悬浮球 → “定时坐标点击（抓取坐标）”→ “新增：抓取坐标”，趁广告还在屏幕上时点/拖动十字准星对准跳过按钮（底部显示坐标，可用 ◀▶▲▼ 每次 2 点微调）→ “确定” → 输入延迟秒数并选择“保存：每次进入前台”或“保存：仅冷启动一次”。之后每次进入前台（按所选触发时机）到点会在该位置用真实触摸点一下；日志出现 `coord tap scheduled` → `coord tap fire: ... window=... hit=...` → `coord tap finished`。多个广告层就再新增几项，例如 2.0s 点右上、4.5s 点右下。点菜单里已有项可重新抓取位置、修改延迟、切换触发时机、停用/启用或删除；点错了随时改。
-5. 悬浮球菜单可随时切回观察模式、查看日志、分享文件或清空规则。悬浮球可拖动，位置记在宿主 App 的 `NSUserDefaults`。悬浮球启动约 30 秒后自动隐藏；隐藏后**三指同时按压屏幕**即可重新显示 30 秒（再次自动隐藏），点悬浮球或打开菜单会重新计时；隐藏只影响球本身，自动识别和点击继续工作。
+5. 悬浮球菜单可随时切回观察模式、查看日志、**清除本 App 日志**（只删当前 App 沙盒里的插件日志文件，含 `.old` 与历史日期，配置和规则不动）、分享文件或清空规则。悬浮球可拖动，位置记在宿主 App 的 `NSUserDefaults`。悬浮球启动约 30 秒后自动隐藏；隐藏后**三指同时按压屏幕**即可重新显示 30 秒（再次自动隐藏），点悬浮球或打开菜单会重新计时；隐藏只影响球本身，自动识别和点击继续工作。
 
 ## 配置说明（config.json）
 
@@ -132,8 +132,22 @@ bash scripts/build.sh
 | `observeLogInterval` | 2.0 | 同一候选在观察模式下的日志节流（无候选时的窗口上下文日志也按此节流） |
 | `maxDepth` / `maxNodes` | 12 / 2500 | 视图树扫描限制 |
 | `targetTexts` | 跳过、关闭、Skip、Close、×、✕、✖、我知道了、以后再说、Not now、No thanks… | 目标文案；默认不含“确认/确定”以免误触 CTA |
+| `countdownPatterns` | 3 条默认正则（见下） | “弱跳过”倒计时文案正则（忽略大小写、匹配原始文本、长度 ≤64 字符），用于不含“跳过/关闭”但实际是跳过按钮的文字，如 `广告5s`、`5秒后跳过`、`跳过3`；可自行增删，非法正则会被忽略（v0.4.3+） |
+| `detectCountdownLabels` | true | 是否启用 `countdownPatterns` 的候选收集与评分；false 时忽略这些正则（v0.4.3+） |
 | `riskyWords` | 支付、购买、开通、订阅、下载、安装、允许、同意、授权、登录… | 命中即拒绝，优先于已采集规则 |
 | `classKeywords` | splash、interstitial、gdt、csj、buad、ksad、pangle、applovin… | 广告 SDK 类名关键词，避免使用过短的 `ad` 降低误报 |
+
+`countdownPatterns` 默认值（JSON 里反斜杠需双写，如 `"\\d"`）：
+
+```json
+"countdownPatterns": [
+  "(?:广告|广告中|ad)\\s*\\d{1,2}\\s*(?:s|秒)",
+  "\\d{1,2}\\s*(?:s|秒)\\s*(?:后)?\\s*(?:跳过|关闭|skip|close)",
+  "(?:跳过|关闭|skip|close)\\s*[:：]?\\s*\\d{1,2}"
+]
+```
+
+命中 `countdownPatterns` 的短文本（≤16 字）只有在“广告层 + 在广告焦点视图内 + 非滚动容器 + 按钮尺寸”时，才会额外得到角落（+1）和小按钮（+1）加分，配合倒计时（+2）与广告层（+3）共 7 分，超过默认阈值 5；正文里大块的“广告 x 秒”不会加分。修改后需重启 App 生效。
 
 `rules.json` 是数组，每条规则形如：
 
@@ -189,7 +203,7 @@ bash scripts/build.sh
 - 路径：宿主 App 沙盒 `Documents/AdAutoClicker/logs/YYYY-MM-DD.log`，超过约 2 MB 轮转为 `.log.old`。
 - 同时输出到 `NSLog`（`[AAC]` 前缀）与 `os_log`，可用 Console 查看。
 - 悬浮球菜单“查看日志”看最近 300 行，“分享配置、规则与日志”可导出到“文件”/AirDrop。
-- 常用事件：`started`（含 `clickMode` / `realtouch=builtin` / `waitCountdown` / `semanticFallback`）、`RealTouch diagnostics`、`Built-in real touch enabled`、`real touch: window=... hit=... target=... sendEvent=... direct=...`、`scan interval -> 250ms (ad signal)` / `idle`（扫描频率切换，DEBUG）、`floating ball auto-hidden` / `floating ball shown`、`three-finger press: revealing floating ball for 30s`、`RealTouch tap dispatched` / `RealTouch tap finished` / `RealTouch tap did not finish`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`；定时坐标点击：`coord tap saved/updated #N: delay=... trigger=... point=(...)`、`coord taps updated` / `coord tap #N deleted` / `coord tap #N changed`、`coord grab started` / `coord grab cancelled`、`coord tap scheduled (activation #N): delay=... trigger=...`、`coord tap fire: ... window=... hit=...`、`coord tap gesture path: preferGestureFeed=1 fed=...`、`coord tap gesture feed: hit=... recognizers=...`（命中链上的手势识别器，v0.4.2+）、`coord tap gesture feed: fed ... state->...`、`coord tap finished: finished=1`、`coord tap skipped: observation mode (autoClickEnabled=NO)` / `no tappable window` / `floating-ball menu / panel is open`。
+- 常用事件：`started`（含 `clickMode` / `realtouch=builtin` / `waitCountdown` / `semanticFallback`）、`RealTouch diagnostics`、`Built-in real touch enabled`、`real touch: window=... hit=... target=... sendEvent=... direct=...`、`scan interval -> 250ms (ad signal)` / `idle`（扫描频率切换，DEBUG）、`floating ball auto-hidden` / `floating ball shown`、`three-finger press: revealing floating ball for 30s`、`RealTouch tap dispatched` / `RealTouch tap finished` / `RealTouch tap did not finish`、`tap target resolved`（容器→文本标签）、`tap point ... hit=... chain=...`（点按坐标上的命中视图链）、`response chain`、`semantic fallback`、`gesture-feed first`（step 0 直接提升为手势喂入）、`next strategy for ... step X -> Y`（DEBUG）、`countdown reached N: retrying fresh touch tap`、`would-click` / `candidate`、`top candidates`（每 2 秒节流输出前 3 名，含低分候选和 `整屏容器` 等原因）、`pending`、`CLICK method=... step=... countdown=...`、`verify OK`（新广告层会带 `NEW layer` / `[next layer already showing]`）、`verify failed`（DEBUG，整轮失败才记 `all click strategies failed` ERROR）、`rule saved`、`rule failed N times in a row`；定时坐标点击：`coord tap saved/updated #N: delay=... trigger=... point=(...)`、`coord taps updated` / `coord tap #N deleted` / `coord tap #N changed`、`coord grab started` / `coord grab cancelled`、`logs cleared by user: removed N file(s)`（菜单清除本 App 日志，v0.4.3+）、`coord tap scheduled (activation #N): delay=... trigger=...`、`coord tap fire: ... window=... hit=...`、`coord tap gesture path: preferGestureFeed=1 fed=...`、`coord tap gesture feed: hit=... recognizers=...`（命中链上的手势识别器，v0.4.2+）、`coord tap gesture feed: fed ... state->...`、`coord tap finished: finished=1`、`coord tap skipped: observation mode (autoClickEnabled=NO)` / `no tappable window` / `floating-ball menu / panel is open`。
 
 ## 兼容性与限制
 

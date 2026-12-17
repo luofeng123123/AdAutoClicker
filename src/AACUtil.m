@@ -38,6 +38,58 @@ NSString *AACNormalizeText(NSString *text) {
     return [out copy];
 }
 
+BOOL AACTextMatchesPatterns(NSString *text, NSArray *patterns) {
+    if (![text isKindOfClass:[NSString class]] || text.length == 0 || text.length > 64) {
+        return NO;
+    }
+    if (![patterns isKindOfClass:[NSArray class]] || patterns.count == 0) {
+        return NO;
+    }
+    static NSMutableDictionary<NSString *, NSRegularExpression *> *cache = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        cache = [NSMutableDictionary dictionary];
+    });
+    NSRange full = NSMakeRange(0, text.length);
+    NSUInteger checked = 0;
+    BOOL matched = NO;
+    for (id item in patterns) {
+        if (++checked > 32) {
+            break;
+        }
+        if (![item isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *source = (NSString *)item;
+        if (source.length == 0 || source.length > 200) {
+            continue;
+        }
+        NSRegularExpression *regex = nil;
+        @synchronized (cache) {
+            regex = cache[source];
+        }
+        if (!regex) {
+            regex = [NSRegularExpression regularExpressionWithPattern:source
+                                                              options:NSRegularExpressionCaseInsensitive
+                                                                error:nil];
+            if (!regex) {
+                continue;
+            }
+            @synchronized (cache) {
+                if (cache.count > 64) {
+                    [cache removeAllObjects];
+                }
+                cache[source] = regex;
+            }
+        }
+        if ([regex firstMatchInString:text options:0 range:full]) {
+            matched = YES;
+            break;
+        }
+    }
+    return matched;
+}
+
 static void AACCollectLabels(UIView *root, NSMutableArray<NSString *> *parts, NSInteger depth, NSInteger *visited) {
     if (parts.count >= 3 || *visited > 12 || depth > 2) {
         return;
@@ -321,6 +373,7 @@ NSInteger AACCountdownValue(NSString *text) {
         NSArray<NSString *> *sources = @[
             @"(?:跳过|关闭|skip|close)\\s*[:：]?\\s*(\\d{1,2})",
             @"(\\d{1,2})\\s*(?:s|秒)?\\s*(?:后)?\\s*(?:跳过|关闭|skip|close)",
+            @"(?:广告|广告中|ad)\\s*(\\d{1,2})\\s*(?:s|秒)",
             @"(\\d{1,2})\\s*(?:s|秒)"
         ];
         NSMutableArray *list = [NSMutableArray array];

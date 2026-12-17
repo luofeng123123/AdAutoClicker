@@ -132,7 +132,10 @@ static BOOL AACHasCountdown(NSString *normalized) {
         }
     }
 
-    BOOL countdown = AACHasCountdown(normText);
+    NSArray *countdownPatterns = [config arrayForKey:@"countdownPatterns"];
+    BOOL countdownPatternHit = [config boolForKey:@"detectCountdownLabels"]
+        && AACTextMatchesPatterns(rawText, countdownPatterns);
+    BOOL countdown = AACHasCountdown(normText) || countdownPatternHit;
     // A splash ad that lives in its own window above UIWindowLevelNormal; main app content is normally level 0.
     BOOL highLevelWindow = window.windowLevel > 0.5;
 
@@ -219,6 +222,21 @@ static BOOL AACHasCountdown(NSString *normalized) {
         if (smallButton) {
             score += 1.0;
             [reasons addObject:@"小按钮"];
+        }
+    }
+    // Countdown-style skip labels without "跳过/关闭" (e.g. "广告5s"): only trusted inside an ad
+    // layer when the text is short, the view is button-sized and sits in a skip corner. Together
+    // with 广告层(+3) + 倒计时(+2) + 角落(+1) + 小按钮(+1) = 7 points, above the default threshold 5.
+    BOOL countdownLabel = countdownPatternHit && adContext.isAdLayer && inAdFocus && !inScrollView
+        && buttonSized && normText.length > 0 && normText.length <= 16;
+    if (countdownLabel) {
+        if (structuralCorner) {
+            score += 1.0;
+            [reasons addObject:@"倒计时角落"];
+        }
+        if (smallButton) {
+            score += 1.0;
+            [reasons addObject:@"倒计时小按钮"];
         }
     }
     // A view covering a large part of the window is an ad container (e.g. GDTDLRootView), never a

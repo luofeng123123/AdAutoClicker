@@ -44,7 +44,11 @@ BOOL AACViewTextMatchesTargets(UIView *view, NSArray *targetTexts);
 /// Used to aim synthesized taps at the actual text instead of the container's centre.
 UIView *AACTapTargetInView(UIView *view, NSArray *targetTexts);
 
-/// Countdown number in strings such as "跳过 5", "5s 后跳过", "跳过广告3" -> 5/3; -1 when absent.
+/// YES when `text` (short, <= 64 chars) matches any regular expression in `patterns`.
+/// Patterns are matched case-insensitively; invalid entries are ignored (never throws).
+BOOL AACTextMatchesPatterns(NSString *text, NSArray *patterns);
+
+/// Countdown number in strings such as "跳过 5", "5s 后跳过", "跳过广告3", "广告5s" -> 5/3/5; -1 when absent.
 NSInteger AACCountdownValue(NSString *text);
 
 #ifdef __cplusplus

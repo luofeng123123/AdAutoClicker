@@ -105,6 +105,18 @@
             @"跳过广告", @"关闭广告", @"我知道了", @"以后再说",
             @"Not now", @"No thanks", @"No, thanks"
         ],
+        // v0.4.3: extra regexes (case-insensitive, matched against raw view text <= 64 chars) that
+        // mark a countdown-style skip label WITHOUT "跳过/关闭" in it, e.g. React Native ads' "广告5s".
+        // Such a label inside an ad layer gets the countdown bonus (+2); when it is also small and
+        // sits in a skip corner it gets the corner (+1) / small-button (+1) bonuses too.
+        // Fully configurable: replace/extend with your own patterns; invalid regexes are ignored.
+        @"countdownPatterns": @[
+            @"(?:广告|广告中|ad)\\s*\\d{1,2}\\s*(?:s|秒)",
+            @"\\d{1,2}\\s*(?:s|秒)\\s*(?:后)?\\s*(?:跳过|关闭|skip|close)",
+            @"(?:跳过|关闭|skip|close)\\s*[:：]?\\s*\\d{1,2}"
+        ],
+        // Set false to ignore countdownPatterns for scoring and candidate collection.
+        @"detectCountdownLabels": @YES,
         @"riskyWords": @[
             @"支付", @"购买", @"开通", @"订阅", @"续费", @"下载", @"安装", @"允许", @"同意",
             @"授权", @"登录", @"注册", @"领取", @"抽奖", @"立即体验", @"立即下载",

@@ -510,6 +510,12 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
         });
     }]];
 
+    [sheet addAction:[UIAlertAction actionWithTitle:@"清除本 App 日志" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf confirmClearLogs];
+        });
+    }]];
+
     [sheet addAction:[UIAlertAction actionWithTitle:@"分享配置、规则与日志" style:UIAlertActionStyleDefault handler:^(UIAlertAction *action) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [weakSelf shareFiles];
@@ -578,6 +584,20 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
         controller.popoverPresentationController.sourceRect = self.ballButton.bounds;
     }
     [self presentController:controller];
+}
+
+- (void)confirmClearLogs {
+    UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"清除本 App 日志"
+                                                                   message:@"会删除插件在当前 App 沙盒里生成的全部日志（含轮转的 .old 和历史日期），配置与规则不受影响。"
+                                                            preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [alert addAction:[UIAlertAction actionWithTitle:@"清除" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *action) {
+        NSUInteger removed = AACLogClearAll();
+        AACLogI(@"logs cleared by user: removed %lu file(s)", (unsigned long)removed);
+        [weakSelf showToast:[NSString stringWithFormat:@"已清除日志（%lu 个文件）", (unsigned long)removed]];
+    }]];
+    [alert addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [self presentController:alert];
 }
 
 - (void)confirmClearRules {

@@ -11,3 +11,7 @@ NSString *AACLogTodayPath(void);
 
 /// Last N lines of today's log file.
 NSString *AACLogRecentLines(NSUInteger maxLines);
+
+/// Delete every log file written by the plugin inside this app's sandbox (today's .log, .old
+/// rotation and older dates). Config / rules are untouched. Returns number of files removed.
+NSUInteger AACLogClearAll(void);

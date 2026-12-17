@@ -16,7 +16,13 @@
 /// YES when a (usually non-interactive) label carries skip/close target text. Inside an ad layer
 /// such a label is a valid tap target for TouchSynth because the parent control handles the touch.
 static BOOL AACViewTextLooksLikeSkipTarget(UIView *view, AACConfig *config) {
-    return AACViewTextMatchesTargets(view, [config arrayForKey:@"targetTexts"]);
+    if (AACViewTextMatchesTargets(view, [config arrayForKey:@"targetTexts"])) {
+        return YES;
+    }
+    if (![config boolForKey:@"detectCountdownLabels"]) {
+        return NO;
+    }
+    return AACTextMatchesPatterns(AACExtractText(view), [config arrayForKey:@"countdownPatterns"]);
 }
 
 @implementation AACScanner

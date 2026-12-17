@@ -96,3 +96,28 @@ NSString *AACLogRecentLines(NSUInteger maxLines) {
     });
     return result;
 }
+
+NSUInteger AACLogClearAll(void) {
+    __block NSUInteger removed = 0;
+    dispatch_sync(AACLogQueue(), ^{
+        @autoreleasepool {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            NSString *dir = AACLogDirectory();
+            NSArray<NSString *> *names = [fm contentsOfDirectoryAtPath:dir error:nil];
+            for (NSString *name in names) {
+                if (![name isKindOfClass:[NSString class]]) {
+                    continue;
+                }
+                NSString *lower = name.lowercaseString;
+                if (![lower hasSuffix:@".log"] && ![lower hasSuffix:@".log.old"]) {
+                    continue;
+                }
+                NSString *path = [dir stringByAppendingPathComponent:name];
+                if ([fm removeItemAtPath:path error:nil]) {
+                    removed++;
+                }
+            }
+        }
+    });
+    return removed;
+}
