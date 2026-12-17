@@ -113,6 +113,7 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
 @property (nonatomic, strong) UIView *teachBanner;
 @property (nonatomic, strong) UILabel *teachLabel;
 @property (nonatomic, strong) UIButton *teachCancelButton;
+@property (nonatomic, assign) CGPoint teachBannerPanStart;
 @property (nonatomic, weak) UIWindow *previousKeyWindow;
 
 // Coordinate grabber (manual timed coordinate taps).
@@ -130,6 +131,7 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
 @property (nonatomic, strong) UILabel *grabCoordLabel;
 @property (nonatomic, strong) UIButton *grabConfirmButton;
 @property (nonatomic, strong) NSArray<UIButton *> *grabNudgeButtons;
+@property (nonatomic, assign) CGPoint grabBannerPanStart;
 @property (nonatomic, assign) CGPoint grabPoint;
 @property (nonatomic, assign) CGPoint grabNormalizedPoint;
 @property (nonatomic, assign) CGPoint grabScreenPoint;
@@ -918,7 +920,7 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     banner.userInteractionEnabled = YES;
 
     UILabel *hint = [[UILabel alloc] initWithFrame:CGRectZero];
-    hint.text = @"抓取坐标：点屏幕或拖动十字准星，对准广告跳过按钮";
+    hint.text = @"≡ 十字对准跳过按钮";
     hint.textColor = [UIColor whiteColor];
     hint.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
     hint.adjustsFontSizeToFitWidth = YES;
@@ -933,6 +935,10 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     [banner addSubview:hint];
     [banner addSubview:cancel];
     [root.view addSubview:banner];
+
+    // The hint bar is compact, off to the left and draggable, so it never hides corner skip buttons.
+    UIPanGestureRecognizer *bannerPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(grabBannerPanned:)];
+    [banner addGestureRecognizer:bannerPan];
 
     UIView *panel = [[UIView alloc] initWithFrame:CGRectZero];
     panel.backgroundColor = [UIColor colorWithWhite:0.05 alpha:0.86];
@@ -1000,10 +1006,13 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     self.grabRootController.view.frame = bounds;
     self.grabCrosshairView.frame = bounds;
 
-    self.grabBanner.frame = CGRectMake(12.0, 58.0, bounds.size.width - 24.0, 46.0);
-    CGFloat bannerWidth = self.grabBanner.bounds.size.width;
-    self.grabHintLabel.frame = CGRectMake(12.0, 0.0, bannerWidth - 12.0 - 64.0, 46.0);
-    self.grabCancelButton.frame = CGRectMake(bannerWidth - 64.0, 6.0, 56.0, 34.0);
+    CGFloat bannerWidth = MIN(216.0, bounds.size.width - 120.0);
+    CGFloat bannerHeight = 44.0;
+    CGFloat bannerY = bounds.size.height * 0.32 - bannerHeight * 0.5;
+    bannerY = MAX(8.0, MIN(bounds.size.height - bannerHeight - 8.0, bannerY));
+    self.grabBanner.frame = CGRectMake(10.0, bannerY, bannerWidth, bannerHeight);
+    self.grabHintLabel.frame = CGRectMake(10.0, 0.0, bannerWidth - 10.0 - 52.0, bannerHeight);
+    self.grabCancelButton.frame = CGRectMake(bannerWidth - 56.0, 5.0, 50.0, 34.0);
 
     CGFloat panelWidth = bounds.size.width - 24.0;
     CGFloat panelHeight = 108.0;
@@ -1094,6 +1103,25 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     }
     self.grabPoint = point;
     [self updateGrabCrosshair];
+}
+
+- (void)grabBannerPanned:(UIPanGestureRecognizer *)recognizer {
+    UIView *rootView = self.grabRootController.view;
+    if (!self.grabbing || !self.grabBanner || !rootView) {
+        return;
+    }
+    if (recognizer.state == UIGestureRecognizerStateBegan) {
+        self.grabBannerPanStart = self.grabBanner.center;
+    }
+    CGPoint translation = [recognizer translationInView:rootView];
+    CGPoint center = CGPointMake(self.grabBannerPanStart.x + translation.x,
+                                 self.grabBannerPanStart.y + translation.y);
+    CGRect bounds = rootView.bounds;
+    CGFloat halfW = self.grabBanner.bounds.size.width * 0.5;
+    CGFloat halfH = self.grabBanner.bounds.size.height * 0.5;
+    center.x = MAX(halfW + 4.0, MIN(bounds.size.width - halfW - 4.0, center.x));
+    center.y = MAX(halfH + 4.0, MIN(bounds.size.height - halfH - 4.0, center.y));
+    self.grabBanner.center = center;
 }
 
 - (void)grabConfirmTapped {
@@ -1301,7 +1329,7 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     banner.userInteractionEnabled = YES;
 
     UILabel *label = [[UILabel alloc] initWithFrame:CGRectZero];
-    label.text = @"教学：点击广告上的关闭 / 跳过按钮";
+    label.text = @"教学：点广告的跳过/关闭按钮";
     label.textColor = [UIColor whiteColor];
     label.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightMedium];
     label.adjustsFontSizeToFitWidth = YES;
@@ -1316,6 +1344,10 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     [banner addSubview:label];
     [banner addSubview:cancel];
     [root.view addSubview:banner];
+
+    // Small and draggable: the old full-width bar at the top covered corner skip buttons.
+    UIPanGestureRecognizer *bannerPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(teachBannerPanned:)];
+    [banner addGestureRecognizer:bannerPan];
 
     self.teachWindow = window;
     self.teachRootController = root;
@@ -1333,10 +1365,35 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
         bounds = [UIScreen mainScreen].bounds;
     }
     self.teachRootController.view.frame = bounds;
-    self.teachBanner.frame = CGRectMake(12.0, 58.0, bounds.size.width - 24.0, 46.0);
-    CGFloat bannerWidth = self.teachBanner.bounds.size.width;
-    self.teachLabel.frame = CGRectMake(12.0, 0.0, bannerWidth - 12.0 - 64.0, 46.0);
-    self.teachCancelButton.frame = CGRectMake(bannerWidth - 64.0, 6.0, 56.0, 34.0);
+    // Compact bar near the lower-middle of the screen, centred horizontally: corner skip/close
+    // buttons (top-right, bottom corners) stay visible and tappable. It can also be dragged.
+    CGFloat bannerWidth = MIN(292.0, bounds.size.width - 40.0);
+    CGFloat bannerHeight = 44.0;
+    CGFloat bannerX = (bounds.size.width - bannerWidth) * 0.5;
+    CGFloat bannerY = bounds.size.height * 0.56 - bannerHeight * 0.5;
+    bannerY = MAX(8.0, MIN(bounds.size.height - bannerHeight - 8.0, bannerY));
+    self.teachBanner.frame = CGRectMake(bannerX, bannerY, bannerWidth, bannerHeight);
+    self.teachLabel.frame = CGRectMake(12.0, 0.0, bannerWidth - 12.0 - 60.0, bannerHeight);
+    self.teachCancelButton.frame = CGRectMake(bannerWidth - 60.0, 5.0, 52.0, 34.0);
+}
+
+- (void)teachBannerPanned:(UIPanGestureRecognizer *)recognizer {
+    UIView *rootView = self.teachRootController.view;
+    if (!self.capturing || !self.teachBanner || !rootView) {
+        return;
+    }
+    if (recognizer.state == UIGestureRecognizerStateBegan) {
+        self.teachBannerPanStart = self.teachBanner.center;
+    }
+    CGPoint translation = [recognizer translationInView:rootView];
+    CGPoint center = CGPointMake(self.teachBannerPanStart.x + translation.x,
+                                 self.teachBannerPanStart.y + translation.y);
+    CGRect bounds = rootView.bounds;
+    CGFloat halfW = self.teachBanner.bounds.size.width * 0.5;
+    CGFloat halfH = self.teachBanner.bounds.size.height * 0.5;
+    center.x = MAX(halfW + 4.0, MIN(bounds.size.width - halfW - 4.0, center.x));
+    center.y = MAX(halfH + 4.0, MIN(bounds.size.height - halfH - 4.0, center.y));
+    self.teachBanner.center = center;
 }
 
 - (void)cancelTeach {
