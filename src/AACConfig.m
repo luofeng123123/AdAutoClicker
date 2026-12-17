@@ -42,7 +42,8 @@
         // Bumped when defaults change in a way existing config.json files should inherit.
         // v3 (v0.4.4): deeper view-tree walk (maxDepth 24 / maxNodes 5000) so React Native modal
         // popups (e.g. small floating ads) are reached instead of hitting the old limits.
-        @"configVersion": @3,
+        // v4 (v0.5.3): OCR hot window 12s -> 15s and idle OCR off by default (battery saving).
+        @"configVersion": @4,
         @"enabled": @YES,
         // Observation mode by default: detect + log only, never click.
         @"autoClickEnabled": @NO,
@@ -126,12 +127,11 @@
         // delivery path as automatic clicks (real touch / gesture feed) and the result is verified
         // by re-running OCR: if the text is still there the phrase is suppressed for a while.
         @"enableOCR": @YES,
-        @"ocrForegroundSeconds": @12.0,
+        @"ocrForegroundSeconds": @15.0,
         @"ocrIntervalMs": @700,
-        // After ocrForegroundSeconds OCR keeps running at this slower interval while the app is
-        // active (chained popups can appear later at the same spot); 0 = stop OCR after the
-        // foreground window (lowest battery use, then only early popups are covered).
-        @"ocrIdleIntervalMs": @3000,
+        // After ocrForegroundSeconds OCR stops by default (0) to save battery. Set a value (e.g.
+        // 3000) to keep scanning slower for chained popups that appear later at the same spot.
+        @"ocrIdleIntervalMs": @0,
         @"ocrStableSeconds": @0.35,
         @"ocrFailureSuppressSeconds": @2.0,
         @"riskyWords": @[
@@ -195,6 +195,19 @@
                 merged[@"maxNodes"] = @5000;
             }
             merged[@"configVersion"] = @3;
+            needsSave = YES;
+        }
+        if (fileValues && [fileValues[@"configVersion"] integerValue] < 4) {
+            // Migration to configVersion 4 (v0.5.3): longer OCR hot window, idle OCR off by default.
+            NSNumber *fg = merged[@"ocrForegroundSeconds"];
+            if ([fg isKindOfClass:[NSNumber class]] && fabs([fg doubleValue] - 12.0) < 0.01) {
+                merged[@"ocrForegroundSeconds"] = @15.0;
+            }
+            NSNumber *idle = merged[@"ocrIdleIntervalMs"];
+            if ([idle isKindOfClass:[NSNumber class]] && fabs([idle doubleValue] - 3000.0) < 0.01) {
+                merged[@"ocrIdleIntervalMs"] = @0;
+            }
+            merged[@"configVersion"] = @4;
             needsSave = YES;
         }
         self.values = merged;
