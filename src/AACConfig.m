@@ -119,6 +119,17 @@
         ],
         // Set false to ignore countdownPatterns for scoring and candidate collection.
         @"detectCountdownLabels": @YES,
+        // v0.5.0: Vision OCR fallback for skip text that is rendered without readable UIKit text
+        // (React Native Fabric paragraphs, WebView, Flutter/canvas, image text). Runs only when the
+        // view-tree scan found no candidate, and only during the first ocrForegroundSeconds after
+        // the app becomes active (0 = run whenever the scan is idle). Taps use the same generic
+        // delivery path as automatic clicks (real touch / gesture feed) and the result is verified
+        // by re-running OCR: if the text is still there the phrase is suppressed for a while.
+        @"enableOCR": @YES,
+        @"ocrForegroundSeconds": @12.0,
+        @"ocrIntervalMs": @700,
+        @"ocrStableSeconds": @0.35,
+        @"ocrFailureSuppressSeconds": @5.0,
         @"riskyWords": @[
             @"支付", @"购买", @"开通", @"订阅", @"续费", @"下载", @"安装", @"允许", @"同意",
             @"授权", @"登录", @"注册", @"领取", @"抽奖", @"立即体验", @"立即下载",

@@ -28,6 +28,7 @@ COMMON_FLAGS=(
   -framework Foundation
   -framework CoreGraphics
   -framework QuartzCore
+  -framework Vision
 )
 
 for ARCH in arm64 arm64e; do

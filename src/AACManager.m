@@ -7,6 +7,7 @@
 #import "AACRealTouch.h"
 #import "AACOverlay.h"
 #import "AACUtil.h"
+#import "AACOCR.h"
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -136,6 +137,22 @@ static double AACUnitCoordValue(id value) {
 @property (nonatomic, assign) BOOL fastEscalation;
 @property (nonatomic, copy) NSString *fastEscalationKey;
 @property (nonatomic, assign) NSTimeInterval fastEscalationAt;
+
+// Vision OCR fallback (v0.5.0): finds skip/close text that is drawn without readable UIKit text.
+@property (nonatomic, assign) NSTimeInterval lastActivationTime;
+@property (nonatomic, assign) BOOL ocrBusy;
+@property (nonatomic, assign) NSTimeInterval lastOCRTime;
+@property (nonatomic, assign) NSTimeInterval ocrVerifyUntil;
+@property (nonatomic, copy) NSString *ocrPendingNorm;
+@property (nonatomic, copy) NSString *ocrPendingText;
+@property (nonatomic, assign) CGPoint ocrPendingPoint;
+@property (nonatomic, assign) NSTimeInterval ocrPendingSince;
+@property (nonatomic, assign) CGFloat ocrPendingScore;
+@property (nonatomic, assign) float ocrPendingConfidence;
+@property (nonatomic, copy) NSString *ocrPendingReason;
+@property (nonatomic, copy) NSString *ocrSuppressNorm;
+@property (nonatomic, assign) NSTimeInterval ocrSuppressUntil;
+@property (nonatomic, assign) NSTimeInterval ocrLastNoMatchLogTime;
 @end
 
 @implementation AACManager
@@ -192,6 +209,7 @@ static double AACUnitCoordValue(id value) {
 
     self.scanner = [[AACScanner alloc] init];
     [self resetTouchQuietForLaunch];
+    self.lastActivationTime = CACurrentMediaTime();
     self.overlay = [[AACOverlay alloc] initWithConfig:self.config delegate:self];
     if ([self.config boolForKey:@"showFloatingBall"]) {
         [self.overlay install];
@@ -516,13 +534,550 @@ static double AACUnitCoordValue(id value) {
     self.lastUserTouch = CACurrentMediaTime();
 }
 
+- (void)clearOCRPending {
+    self.ocrPendingNorm = nil;
+    self.ocrPendingText = nil;
+    self.ocrPendingPoint = CGPointZero;
+    self.ocrPendingSince = 0.0;
+    self.ocrPendingScore = 0.0;
+    self.ocrPendingConfidence = 0.0f;
+    self.ocrPendingReason = nil;
+}
+
+#pragma mark - OCR text detection (Vision fallback, v0.5.0)
+
+/// Composites the visible app windows (excluding the tweak's own overlay and system chrome) into
+/// one screenshot at up to 2x scale. Main thread only.
+- (UIImage *)ocrScreenshot {
+    CGSize size = [UIScreen mainScreen].bounds.size;
+    if (size.width < 1.0 || size.height < 1.0) {
+        return nil;
+    }
+    CGFloat scale = [UIScreen mainScreen].scale;
+    if (scale < 1.0) {
+        scale = 1.0;
+    }
+    if (scale > 2.0) {
+        scale = 2.0;
+    }
+    NSMutableArray<UIWindow *> *appWindows = [NSMutableArray array];
+    for (UIWindow *window in [self coordTapWindowsTopFirst]) {
+        if (AACIsOwnOverlayWindow(window) || AACIsSystemChromeWindow(window)) {
+            continue;
+        }
+        [appWindows addObject:window];
+    }
+    if (appWindows.count == 0) {
+        return nil;
+    }
+    UIGraphicsImageRendererFormat *format = [UIGraphicsImageRendererFormat defaultFormat];
+    format.scale = scale;
+    format.opaque = YES;
+    UIGraphicsImageRenderer *renderer = [[UIGraphicsImageRenderer alloc] initWithSize:size format:format];
+    return [renderer imageWithActions:^(UIGraphicsImageRendererContext *context) {
+        CGContextRef cg = context.CGContext;
+        [[UIColor blackColor] setFill];
+        CGContextFillRect(cg, CGRectMake(0.0, 0.0, size.width, size.height));
+        // coordTapWindowsTopFirst is front-to-back; draw back-to-front so the topmost ad is visible.
+        for (UIWindow *window in [appWindows reverseObjectEnumerator]) {
+            if (!window || window.hidden || window.alpha < 0.02) {
+                continue;
+            }
+            CGRect screenRect = window.frame;
+            @try {
+                screenRect = [window convertRect:window.bounds toWindow:nil];
+            } @catch (NSException *exception) {
+            }
+            CGContextSaveGState(cg);
+            CGContextTranslateCTM(cg, screenRect.origin.x, screenRect.origin.y);
+            BOOL drawn = NO;
+            @try {
+                drawn = [window drawViewHierarchyInRect:CGRectMake(0.0, 0.0, window.bounds.size.width, window.bounds.size.height)
+                                     afterScreenUpdates:NO];
+            } @catch (NSException *exception) {
+                drawn = NO;
+            }
+            if (!drawn) {
+                @try {
+                    [window.layer renderInContext:cg];
+                } @catch (NSException *exception) {
+                }
+            }
+            CGContextRestoreGState(cg);
+        }
+    }];
+}
+
+/// Captures a screenshot on the main thread and runs Vision OCR on a background queue.
+- (void)runOCRSilentlyWithCompletion:(void (^)(NSArray<NSDictionary *> *observations, NSString *error))completion {
+    if (![NSThread isMainThread] || self.ocrBusy) {
+        return;
+    }
+    UIImage *image = [self ocrScreenshot];
+    if (!image) {
+        if (completion) {
+            completion(nil, @"no screenshot");
+        }
+        return;
+    }
+    self.ocrBusy = YES;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *error = nil;
+        NSArray<NSDictionary *> *results = AACRecognizeTextInImage(image, &error);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            AACManager *strongSelf = weakSelf;
+            if (strongSelf) {
+                strongSelf.ocrBusy = NO;
+            }
+            if (completion) {
+                completion(results, error);
+            }
+        });
+    });
+}
+
+/// Scores one OCR observation against skip words / countdown patterns.
+/// Returns nil when it is not a usable skip/close label.
+- (NSDictionary *)ocrMatchForObservation:(NSDictionary *)obs {
+    NSString *raw = obs[@"text"];
+    if (![raw isKindOfClass:[NSString class]]) {
+        return nil;
+    }
+    NSString *trim = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (trim.length == 0 || trim.length > 12) {
+        return nil;
+    }
+    float confidence = [obs[@"confidence"] floatValue];
+    if (confidence < 0.10f) {
+        return nil;
+    }
+    NSString *norm = AACNormalizeText(trim);
+    if (norm.length == 0) {
+        return nil;
+    }
+    for (NSString *word in [self.config arrayForKey:@"riskyWords"]) {
+        if (![word isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *normalizedWord = AACNormalizeText(word);
+        if (normalizedWord.length > 0 && [norm containsString:normalizedWord]) {
+            return nil;
+        }
+    }
+    BOOL textHit = NO;
+    BOOL exactHit = NO;
+    BOOL matchedSpecific = NO;
+    for (NSString *target in [self.config arrayForKey:@"targetTexts"]) {
+        if (![target isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        NSString *normalizedTarget = AACNormalizeText(target);
+        if (normalizedTarget.length == 0) {
+            continue;
+        }
+        if ([norm containsString:normalizedTarget]) {
+            textHit = YES;
+            if ([norm isEqualToString:normalizedTarget]) {
+                exactHit = YES;
+            }
+            BOOL generic = [normalizedTarget isEqualToString:@"关闭"] || [normalizedTarget isEqualToString:@"close"];
+            if (!generic) {
+                matchedSpecific = YES;
+            }
+        }
+    }
+    BOOL countdown = AACTextMatchesPatterns(trim, [self.config arrayForKey:@"countdownPatterns"]);
+    if (!textHit && !countdown) {
+        return nil;
+    }
+    CGFloat x = [obs[@"x"] doubleValue];
+    CGFloat y = [obs[@"y"] doubleValue];
+    CGFloat w = [obs[@"w"] doubleValue];
+    CGFloat h = [obs[@"h"] doubleValue];
+    if (w <= 0.0 || h <= 0.0) {
+        return nil;
+    }
+    CGFloat cx = x + w * 0.5;
+    CGFloat cy = y + h * 0.5;
+    CGFloat area = w * h;
+    if (area > 0.20) {
+        return nil; // a big OCR block is content text, never a skip button label
+    }
+    BOOL corner = (cx >= 0.60 && cy <= 0.35) || (cx >= 0.60 && cy >= 0.65) || (cx <= 0.40 && cy >= 0.65);
+    // A bare "关闭/close" is too common in normal app UI: accept it only in a skip corner on a
+    // small box, unless the text itself is ad-specific ("关闭广告" etc.) or has a countdown.
+    if (!matchedSpecific && !countdown && !corner) {
+        return nil;
+    }
+    if (!corner && area > 0.08) {
+        return nil;
+    }
+    CGFloat score = 5.0;
+    NSMutableArray<NSString *> *reasons = [NSMutableArray arrayWithObject:@"OCR文本"];
+    if (exactHit) {
+        score += 1.0;
+        [reasons addObject:@"精确目标"];
+    }
+    if (countdown) {
+        score += 2.0;
+        [reasons addObject:@"倒计时"];
+    }
+    if (corner) {
+        score += 1.0;
+        [reasons addObject:@"角落"];
+    }
+    if (area <= 0.06) {
+        score += 1.0;
+        [reasons addObject:@"小按钮"];
+    }
+    return @{
+        @"text": trim,
+        @"norm": norm,
+        @"score": @(score),
+        @"reason": [reasons componentsJoinedByString:@"+"],
+        @"cx": @(cx),
+        @"cy": @(cy),
+        @"confidence": @(confidence),
+        @"box": [NSString stringWithFormat:@"(%.3f, %.3f, %.3f, %.3f)", x, y, w, h]
+    };
+}
+
+/// Called from the scan tick when the view-tree scan found no candidate.
+- (void)maybeRunOCRInTick {
+    if (!self.started || !self.config) {
+        return;
+    }
+    if (![self.config boolForKey:@"enableOCR"]) {
+        return;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState != UIApplicationStateActive) {
+        return;
+    }
+    if ([self.overlay isBusy] || self.ocrBusy) {
+        return;
+    }
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now < self.ocrVerifyUntil) {
+        return;
+    }
+    NSTimeInterval interval = MAX(0.3, [self.config doubleForKey:@"ocrIntervalMs"] / 1000.0);
+    if ((now - self.lastOCRTime) < interval) {
+        return;
+    }
+    NSTimeInterval foregroundWindow = [self.config doubleForKey:@"ocrForegroundSeconds"];
+    if (foregroundWindow > 0.0 && self.lastActivationTime > 0.0 && (now - self.lastActivationTime) > foregroundWindow) {
+        return;
+    }
+    self.lastOCRTime = now;
+    __weak typeof(self) weakSelf = self;
+    [self runOCRSilentlyWithCompletion:^(NSArray<NSDictionary *> *observations, NSString *error) {
+        AACManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        NSTimeInterval doneAt = CACurrentMediaTime();
+        if (!observations) {
+            if (error.length > 0 && (doneAt - strongSelf.ocrLastNoMatchLogTime) > 5.0) {
+                strongSelf.ocrLastNoMatchLogTime = doneAt;
+                AACLogE(@"ocr unavailable: %@", error);
+            }
+            return;
+        }
+        [strongSelf handleOCRObservations:observations now:doneAt];
+    }];
+}
+
+- (void)handleOCRObservations:(NSArray<NSDictionary *> *)observations now:(NSTimeInterval)now {
+    if (!self.started || [self.overlay isBusy]) {
+        return;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState != UIApplicationStateActive) {
+        return;
+    }
+    NSDictionary *best = nil;
+    NSMutableArray<NSString *> *texts = [NSMutableArray array];
+    for (NSDictionary *obs in observations) {
+        NSString *text = obs[@"text"];
+        if (![text isKindOfClass:[NSString class]]) {
+            continue;
+        }
+        if (texts.count < 6 && text.length <= 16) {
+            [texts addObject:text];
+        }
+        NSDictionary *match = [self ocrMatchForObservation:obs];
+        if (match && (!best || [match[@"score"] doubleValue] > [best[@"score"] doubleValue])) {
+            best = match;
+        }
+    }
+    if (!best) {
+        if (self.ocrPendingNorm.length > 0) {
+            AACLogD(@"ocr pending cleared: text gone (%@)", self.ocrPendingText ?: @"");
+        }
+        [self clearOCRPending];
+        NSString *joined = [texts componentsJoinedByString:@" | "];
+        NSString *lower = joined.lowercaseString;
+        BOOL interesting = [lower containsString:@"广告"] || [lower containsString:@"跳过"]
+            || [lower containsString:@"关闭"] || [lower containsString:@"skip"]
+            || [lower containsString:@"close"] || [lower containsString:@"×"];
+        if (interesting && (now - self.ocrLastNoMatchLogTime) > 3.0) {
+            self.ocrLastNoMatchLogTime = now;
+            AACLogD(@"ocr no-match texts: %@", joined);
+        }
+        return;
+    }
+    NSString *norm = best[@"norm"];
+    if (self.ocrSuppressNorm.length > 0 && [self.ocrSuppressNorm isEqualToString:norm] && now < self.ocrSuppressUntil) {
+        return;
+    }
+    CGPoint point = CGPointMake([best[@"cx"] doubleValue], [best[@"cy"] doubleValue]);
+    BOOL samePending = self.ocrPendingNorm.length > 0
+        && [self.ocrPendingNorm isEqualToString:norm]
+        && fabs(self.ocrPendingPoint.x - point.x) <= 0.10
+        && fabs(self.ocrPendingPoint.y - point.y) <= 0.10;
+    if (!samePending) {
+        [self clearOCRPending];
+        self.ocrPendingNorm = norm;
+        self.ocrPendingText = best[@"text"];
+        self.ocrPendingPoint = point;
+        self.ocrPendingSince = now;
+        self.ocrPendingScore = [best[@"score"] doubleValue];
+        self.ocrPendingConfidence = [best[@"confidence"] floatValue];
+        self.ocrPendingReason = best[@"reason"];
+        BOOL autoClick = [self.config boolForKey:@"autoClickEnabled"];
+        AACLogI(@"%@ text=%@ score=%.1f conf=%.2f box=%@ reason=%@",
+                autoClick ? @"ocr candidate" : @"ocr would-click",
+                self.ocrPendingText, self.ocrPendingScore, self.ocrPendingConfidence,
+                best[@"box"] ?: @"-", self.ocrPendingReason ?: @"OCR");
+        // OCR cadence can be slower than the scan timer: kick one confirmation pass after
+        // ocrStableSeconds so a real popup is tapped quickly, then act on the second sighting.
+        NSTimeInterval stable = MAX(0.2, [self.config doubleForKey:@"ocrStableSeconds"]);
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(stable * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            AACManager *strongSelf = weakSelf;
+            if (!strongSelf) {
+                return;
+            }
+            if (strongSelf.ocrPendingNorm.length == 0 || strongSelf.ocrBusy) {
+                return;
+            }
+            if (CACurrentMediaTime() < strongSelf.ocrVerifyUntil) {
+                return;
+            }
+            [strongSelf runOCRSilentlyWithCompletion:^(NSArray<NSDictionary *> *observations, NSString *error) {
+                AACManager *strongSelf2 = weakSelf;
+                if (!strongSelf2 || !observations) {
+                    return;
+                }
+                [strongSelf2 handleOCRObservations:observations now:CACurrentMediaTime()];
+            }];
+        });
+        return;
+    }
+    NSTimeInterval stable = MAX(0.2, [self.config doubleForKey:@"ocrStableSeconds"]);
+    if ((now - self.ocrPendingSince) < stable) {
+        return;
+    }
+    if (![self.config boolForKey:@"autoClickEnabled"]) {
+        return;
+    }
+    [self tapOCRCandidateWithText:self.ocrPendingText
+                             norm:norm
+                            point:point
+                            score:self.ocrPendingScore
+                           reason:self.ocrPendingReason
+                       confidence:self.ocrPendingConfidence];
+}
+
+- (void)tapOCRCandidateWithText:(NSString *)text
+                           norm:(NSString *)norm
+                          point:(CGPoint)unitPoint
+                          score:(CGFloat)score
+                         reason:(NSString *)reason
+                     confidence:(float)confidence {
+    if (!self.started) {
+        return;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState != UIApplicationStateActive) {
+        return;
+    }
+    if ([self.overlay isBusy]) {
+        return;
+    }
+    if (![self.config boolForKey:@"autoClickEnabled"]) {
+        return;
+    }
+    NSTimeInterval now = CACurrentMediaTime();
+    if (now < self.chainPauseUntil) {
+        AACLogD(@"ocr tap deferred: chain pause active");
+        return;
+    }
+    if ((now - self.lastUserTouch) < [self.config doubleForKey:@"userTouchQuiet"]) {
+        AACLogD(@"ocr tap deferred: user touch quiet");
+        return;
+    }
+    if (now < self.nextClickAllowedTime) {
+        return;
+    }
+    [self pruneClickTimes:now];
+    if ((NSInteger)self.clickTimes.count >= [self.config integerForKey:@"maxPerMinute"]) {
+        AACLogD(@"ocr tap deferred: maxPerMinute reached");
+        return;
+    }
+    CGSize screenSize = [UIScreen mainScreen].bounds.size;
+    if (screenSize.width < 1.0 || screenSize.height < 1.0) {
+        return;
+    }
+    CGPoint screenPoint = CGPointMake(unitPoint.x * screenSize.width, unitPoint.y * screenSize.height);
+    UIWindow *targetWindow = nil;
+    UIView *hitView = nil;
+    CGPoint pointInWindow = CGPointZero;
+    for (UIWindow *window in [self coordTapWindowsTopFirst]) {
+        if (AACIsOwnOverlayWindow(window) || AACIsSystemChromeWindow(window)) {
+            continue;
+        }
+        CGPoint point = CGPointZero;
+        @try {
+            point = [window convertPoint:screenPoint fromWindow:nil];
+        } @catch (NSException *exception) {
+            continue;
+        }
+        if (!CGRectContainsPoint(window.bounds, point)) {
+            continue;
+        }
+        UIView *hit = [window hitTest:point withEvent:nil];
+        if (!hit || hit == window) {
+            continue;
+        }
+        targetWindow = window;
+        hitView = hit;
+        pointInWindow = point;
+        break;
+    }
+    if (!targetWindow || !hitView) {
+        AACLogE(@"ocr tap skipped: no tappable window at (%.3f, %.3f) for %@",
+                unitPoint.x, unitPoint.y, text);
+        return;
+    }
+    NSString *method = @"realtouch";
+    if ([AACClicker preferGestureFeedAtWindowPoint:pointInWindow inWindow:targetWindow]) {
+        BOOL fed = [AACClicker feedSyntheticTapToGesturesAtWindowPoint:pointInWindow inWindow:targetWindow];
+        AACLogI(@"ocr gesture path: preferGestureFeed=1 fed=%d text=%@ hit=%@",
+                fed, text, NSStringFromClass([hitView class]));
+        if (fed) {
+            method = @"gesture-feed";
+        }
+    }
+    if (![method isEqualToString:@"gesture-feed"]) {
+        [AACRealTouch tapInWindow:targetWindow atPoint:pointInWindow duration:0.08 completion:^(BOOL finished) {
+            AACLogD(@"ocr real touch finished: finished=%d text=%@ hit=%@",
+                    finished, text, NSStringFromClass([hitView class]));
+        }];
+    }
+    self.lastClickTime = now;
+    [self.clickTimes addObject:@(now)];
+    [self pruneClickTimes:now];
+    NSTimeInterval cooldownBase = MAX(0.3, [self.config doubleForKey:@"clickCooldown"]);
+    self.nextClickAllowedTime = now + cooldownBase;
+    if (self.clickChainStart <= 0.0 || (now - self.clickChainStart) > 15.0) {
+        self.clickChainStart = now;
+        self.clickChainCount = 0;
+    }
+    self.clickChainCount++;
+    NSInteger maxChain = MAX(1, [self.config integerForKey:@"maxChainClicks"]);
+    if (self.clickChainCount >= maxChain) {
+        NSTimeInterval pause = MAX(1.0, [self.config doubleForKey:@"chainPauseSeconds"]);
+        self.chainPauseUntil = now + pause;
+        AACLogI(@"chain guard: %ld clicks in a row, pausing %.0fs", (long)self.clickChainCount, pause);
+        self.clickChainCount = 0;
+        self.clickChainStart = 0.0;
+    }
+    AACLogI(@"ocr CLICK method=%@ text=%@ score=%.1f conf=%.2f point=(%.3f, %.3f) screen=(%.1f, %.1f) window=%@ hit=%@ reason=%@",
+            method, text, score, confidence, unitPoint.x, unitPoint.y, screenPoint.x, screenPoint.y,
+            NSStringFromClass([targetWindow class]), NSStringFromClass([hitView class]), reason ?: @"OCR");
+    [self clearOCRPending];
+    self.ocrVerifyUntil = now + 1.2;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.55 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        AACManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        [strongSelf verifyOCRTapForText:text norm:norm attempt:0];
+    });
+}
+
+- (void)verifyOCRTapForText:(NSString *)text norm:(NSString *)norm attempt:(NSInteger)attempt {
+    if (!self.started) {
+        return;
+    }
+    UIApplication *app = [UIApplication sharedApplication];
+    if (app.applicationState != UIApplicationStateActive) {
+        self.ocrVerifyUntil = 0.0;
+        return;
+    }
+    __weak typeof(self) weakSelf = self;
+    [self runOCRSilentlyWithCompletion:^(NSArray<NSDictionary *> *observations, NSString *error) {
+        AACManager *strongSelf = weakSelf;
+        if (!strongSelf) {
+            return;
+        }
+        if (!observations) {
+            strongSelf.ocrVerifyUntil = 0.0;
+            return;
+        }
+        BOOL still = NO;
+        for (NSDictionary *obs in observations) {
+            NSDictionary *match = [strongSelf ocrMatchForObservation:obs];
+            if (match && [match[@"norm"] isEqualToString:norm]) {
+                still = YES;
+                break;
+            }
+        }
+        if (still && attempt == 0) {
+            // Give a closing animation one more look before treating the tap as failed.
+            __weak typeof(strongSelf) weakSelf2 = strongSelf;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                AACManager *strongSelf2 = weakSelf2;
+                if (!strongSelf2) {
+                    return;
+                }
+                [strongSelf2 verifyOCRTapForText:text norm:norm attempt:1];
+            });
+            return;
+        }
+        if (still) {
+            NSTimeInterval suppress = MAX(1.0, [strongSelf.config doubleForKey:@"ocrFailureSuppressSeconds"]);
+            strongSelf.ocrSuppressNorm = norm;
+            strongSelf.ocrSuppressUntil = CACurrentMediaTime() + suppress;
+            AACLogI(@"ocr verify failed: text still visible after click (%@); suppressing %.0fs", text, suppress);
+        } else {
+            strongSelf.ocrSuppressNorm = nil;
+            strongSelf.ocrSuppressUntil = 0.0;
+            AACLogI(@"ocr verify OK: text gone after click (%@)", text);
+            [strongSelf.overlay showToast:@"已自动点击"];
+        }
+        strongSelf.ocrVerifyUntil = 0.0;
+    }];
+}
+
 #pragma mark - Notifications
 
 - (void)appDidBecomeActive:(NSNotification *)notification {
     [self resetTouchQuietForLaunch];
     [self resetPending];
     [self.overlay ensureOnTop];
-    self.lastAdSignalTime = CACurrentMediaTime();
+    NSTimeInterval now = CACurrentMediaTime();
+    self.lastAdSignalTime = now;
+    self.lastActivationTime = now;
+    self.lastOCRTime = 0.0;
+    self.ocrVerifyUntil = 0.0;
+    self.ocrSuppressNorm = nil;
+    self.ocrSuppressUntil = 0.0;
+    [self clearOCRPending];
     [self startTimerWithInterval:[self fastScanInterval]];
     [self scheduleImmediateTick];
     self.activationCount += 1;
@@ -532,12 +1087,16 @@ static double AACUnitCoordValue(id value) {
 - (void)appWillResignActive:(NSNotification *)notification {
     [self resetPending];
     [self cancelPendingCoordTaps];
+    [self clearOCRPending];
+    self.ocrVerifyUntil = 0.0;
     [self stopTimer]; // no scanning while the app is not active
 }
 
 - (void)appDidEnterBackground:(NSNotification *)notification {
     [self resetPending];
     [self cancelPendingCoordTaps];
+    [self clearOCRPending];
+    self.ocrVerifyUntil = 0.0;
     [self stopTimer];
 }
 
@@ -689,6 +1248,9 @@ static double AACUnitCoordValue(id value) {
             self.lastNoCandidateLogTime = now;
             AACLogD(@"no candidate; windows: %@", [self.scanner.lastAdContexts componentsJoinedByString:@" ; "]);
         }
+        // UIKit view-tree scan found nothing: fall back to Vision OCR for text that is drawn
+        // without readable UIKit text (React Native Fabric / WebView / canvas).
+        [self maybeRunOCRInTick];
         return;
     }
     self.lastCandidateSeenTime = now;
