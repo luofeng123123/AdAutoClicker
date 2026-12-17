@@ -1484,6 +1484,48 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     return result;
 }
 
+/// Deepest visible view under `pointInWindow` (in `window` coordinates) that carries short text.
+/// Used when a tap hits a big gesture-bearing container (e.g. React Native's UILayoutContainerView)
+/// instead of the actual "关闭广告" text node inside it.
+static UIView *AACTextLeafAtPoint(UIView *root,
+                                  UIWindow *window,
+                                  CGPoint pointInWindow,
+                                  NSInteger depth,
+                                  NSInteger *budget) {
+    if (!root || root.hidden || root.alpha < 0.02 || *budget <= 0 || depth > 32) {
+        return nil;
+    }
+    (*budget)--;
+    NSArray<UIView *> *subviews = root.subviews;
+    for (NSInteger i = (NSInteger)subviews.count - 1; i >= 0; i--) {
+        UIView *sub = subviews[(NSUInteger)i];
+        if (!sub || sub.hidden || sub.alpha < 0.02 || *budget <= 0) {
+            continue;
+        }
+        CGPoint p = CGPointZero;
+        @try {
+            p = [sub convertPoint:pointInWindow fromView:window];
+        } @catch (NSException *exception) {
+            continue;
+        }
+        if (sub.bounds.size.width <= 0.0 || sub.bounds.size.height <= 0.0) {
+            continue;
+        }
+        if (!CGRectContainsPoint(sub.bounds, p)) {
+            continue;
+        }
+        UIView *found = AACTextLeafAtPoint(sub, window, pointInWindow, depth + 1, budget);
+        if (found) {
+            return found;
+        }
+    }
+    NSString *text = AACExtractText(root);
+    if (text.length > 0 && text.length <= 24) {
+        return root;
+    }
+    return nil;
+}
+
 /// Finds the best teaching target at a screen point across all visible app windows, topmost first.
 /// Prefers a hit that resolves to a real clickable control; falls back to the first real subview.
 /// Windows whose hitTest returns only the window itself (empty area / system overlay) are skipped.
@@ -1559,6 +1601,36 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
     }
     [self ensureOnTop];
 
+    // A tap on a React Native text button hit-tests to a big gesture-bearing container
+    // (UILayoutContainerView / RCTRootContentView ...). Prefer the small text node under the point
+    // so the saved rule records the actual "关闭广告" label instead of a full-screen container.
+    if (targetWindow) {
+        CGPoint pointInTarget = pointInTeachWindow;
+        @try {
+            pointInTarget = [targetWindow convertPoint:pointInTeachWindow fromWindow:teachWindow];
+        } @catch (NSException *exception) {
+            pointInTarget = pointInTeachWindow;
+        }
+        CGRect controlFrame = [control convertRect:control.bounds toView:targetWindow];
+        CGFloat windowArea = targetWindow.bounds.size.width * targetWindow.bounds.size.height;
+        CGFloat controlArea = controlFrame.size.width * controlFrame.size.height;
+        BOOL bigContainer = windowArea > 0.0 && (controlArea / windowArea) > 0.20;
+        if (bigContainer && ![control isKindOfClass:[UIControl class]]) {
+            NSInteger leafBudget = 1500;
+            UIView *leaf = AACTextLeafAtPoint(targetWindow, targetWindow, pointInTarget, 0, &leafBudget);
+            if (leaf && leaf != control) {
+                CGRect leafFrame = [leaf convertRect:leaf.bounds toView:targetWindow];
+                CGFloat leafArea = leafFrame.size.width * leafFrame.size.height;
+                if (leafArea > 4.0 && windowArea > 0.0 && (leafArea / windowArea) <= 0.15) {
+                    AACLogI(@"teach: hit=%@ covers %.0f%% of window, refined to text leaf=%@ text=%@",
+                            NSStringFromClass([control class]), (controlArea / windowArea) * 100.0,
+                            NSStringFromClass([leaf class]), AACExtractText(leaf));
+                    control = leaf;
+                }
+            }
+        }
+    }
+
     // hitTestTeachPoint already resolved the nearest UIControl / gesture view when there was one.
     // A plain view with no gesture recognizers is accepted only if it looks like a real button:
     // text-bearing or button-sized (some ads use image-only views with raw touchesBegan:).
@@ -1612,6 +1684,14 @@ BOOL AACIsOwnOverlayWindow(UIWindow *window) {
         name = [name substringToIndex:24];
     }
     CGRect relativeFrame = AACRelativeFrame(view, window);
+    CGFloat relArea = relativeFrame.size.width * relativeFrame.size.height;
+    // Full-screen containers / big empty layouts are never a skip button (v0.4.4).
+    if (relArea >= 0.5) {
+        return nil;
+    }
+    if (rawText.length == 0 && relArea > 0.2) {
+        return nil;
+    }
     NSArray<NSString *> *ancestors = AACAncestorClasses(view);
     if (ancestors.count > 8) {
         ancestors = [ancestors subarrayWithRange:NSMakeRange(0, 8)];

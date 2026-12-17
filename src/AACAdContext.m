@@ -64,6 +64,22 @@ static NSString *AACCheapTextForView(UIView *view) {
         }
         return button.accessibilityLabel;
     }
+    // RCTTextView-style custom text views: read `attributedText` / `text` like AACExtractText does.
+    @try {
+        if ([view respondsToSelector:@selector(attributedText)]) {
+            id attributed = [view valueForKey:@"attributedText"];
+            if ([attributed isKindOfClass:[NSAttributedString class]] && [(NSAttributedString *)attributed string].length > 0) {
+                return [(NSAttributedString *)attributed string];
+            }
+        }
+        if ([view respondsToSelector:@selector(text)]) {
+            id text = [view valueForKey:@"text"];
+            if ([text isKindOfClass:[NSString class]] && [(NSString *)text length] > 0) {
+                return (NSString *)text;
+            }
+        }
+    } @catch (NSException *exception) {
+    }
     return view.accessibilityLabel;
 }
 
@@ -94,12 +110,23 @@ static NSString *AACCheapTextForView(UIView *view) {
         [classBlob appendFormat:@"%@|", rootVCClass];
     }
 
-    NSMutableArray<UIView *> *stack = [NSMutableArray arrayWithObject:window];
+    // Breadth-first walk with the configured node budget (v0.4.4): React Native modals / small
+    // floating popups hang off the top-level window (UITransitionView -> RNSModalScreen), while a
+    // deep main-screen feed can contain thousands of nodes. BFS reaches the popup early instead of
+    // exhausting a small DFS budget inside the main content (the old 800-node cap missed them).
+    NSMutableArray<UIView *> *queue = [NSMutableArray arrayWithObject:window];
+    NSUInteger head = 0;
     NSInteger visited = 0;
-    const NSInteger maxNodes = 800;
-    while (stack.count > 0 && visited < maxNodes) {
-        UIView *view = [stack lastObject];
-        [stack removeLastObject];
+    NSInteger maxNodes = [config integerForKey:@"maxNodes"];
+    if (maxNodes < 800) {
+        maxNodes = 800;
+    }
+    if (maxNodes > 8000) {
+        maxNodes = 8000;
+    }
+    while (head < queue.count && visited < maxNodes) {
+        UIView *view = queue[head];
+        head++;
         visited++;
         if (view.hidden || view.alpha < 0.02) {
             continue;
@@ -151,10 +178,11 @@ static NSString *AACCheapTextForView(UIView *view) {
         }
 
         NSArray<UIView *> *subviews = view.subviews;
-        if (subviews.count > 0) {
-            // Push in reverse so the first subview is visited first (keeps traversal deterministic).
-            for (NSInteger i = (NSInteger)subviews.count - 1; i >= 0; i--) {
-                [stack addObject:subviews[(NSUInteger)i]];
+        if (subviews.count > 0 && queue.count < (NSUInteger)maxNodes) {
+            for (UIView *sub in subviews) {
+                if (sub && !sub.hidden && sub.alpha >= 0.02) {
+                    [queue addObject:sub];
+                }
             }
         }
     }

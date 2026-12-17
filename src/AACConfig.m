@@ -40,7 +40,9 @@
 + (NSDictionary *)defaultValues {
     return @{
         // Bumped when defaults change in a way existing config.json files should inherit.
-        @"configVersion": @2,
+        // v3 (v0.4.4): deeper view-tree walk (maxDepth 24 / maxNodes 5000) so React Native modal
+        // popups (e.g. small floating ads) are reached instead of hitting the old limits.
+        @"configVersion": @3,
         @"enabled": @YES,
         // Observation mode by default: detect + log only, never click.
         @"autoClickEnabled": @NO,
@@ -96,8 +98,8 @@
         @"maxChainClicks": @6,
         @"chainPauseSeconds": @10.0,
         @"maxPerMinute": @6,
-        @"maxDepth": @12,
-        @"maxNodes": @2500,
+        @"maxDepth": @24,
+        @"maxNodes": @5000,
         @"observeLogInterval": @2.0,
 
         @"targetTexts": @[
@@ -167,6 +169,19 @@
             merged[@"configVersion"] = @2;
             needsSave = YES;
         }
+        if (fileValues && [fileValues[@"configVersion"] integerValue] < 3) {
+            // Migration to configVersion 3 (v0.4.4): deeper/larger scans for deeply nested popups.
+            NSNumber *depth = merged[@"maxDepth"];
+            if ([depth isKindOfClass:[NSNumber class]] && [depth integerValue] <= 12) {
+                merged[@"maxDepth"] = @24;
+            }
+            NSNumber *nodes = merged[@"maxNodes"];
+            if ([nodes isKindOfClass:[NSNumber class]] && [nodes integerValue] <= 2500) {
+                merged[@"maxNodes"] = @5000;
+            }
+            merged[@"configVersion"] = @3;
+            needsSave = YES;
+        }
         self.values = merged;
         if (needsSave) {
             [self saveConfig];
@@ -214,6 +229,16 @@
     if (cls && [cls isSubclassOfClass:[UIWindow class]]) {
         return NO;
     }
+    // Full-screen containers (e.g. a UILayoutContainerView captured when teaching a React Native
+    // text button) can never be a tap target: reject anything covering half the window or more.
+    NSArray *frame = rule[@"relFrame"];
+    if ([frame isKindOfClass:[NSArray class]] && frame.count == 4) {
+        double w = [frame[2] doubleValue];
+        double h = [frame[3] doubleValue];
+        if (w * h >= 0.5) {
+            return NO;
+        }
+    }
     return YES;
 }
 
@@ -240,7 +265,7 @@
         }
     }
     if (dropped > 0) {
-        AACLogE(@"dropped %ld invalid rule(s) (whole-window target saved by an older teach capture)",
+        AACLogE(@"dropped %ld invalid rule(s) (whole-window / full-screen container target)",
                 (long)dropped);
         [self saveRules];
     }

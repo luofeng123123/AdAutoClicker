@@ -151,6 +151,26 @@ NSString *AACExtractText(UIView *view) {
             add(label.attributedText.string);
         }
     }
+    // React Native's RCTTextView (and similar custom text views) store their string in `text` /
+    // `attributedText` without being a UILabel, so AACExtractText used to miss them.
+    if (![view isKindOfClass:[UILabel class]] && ![view isKindOfClass:[UIButton class]]) {
+        @try {
+            if ([view respondsToSelector:@selector(attributedText)]) {
+                id attributed = [view valueForKey:@"attributedText"];
+                if ([attributed isKindOfClass:[NSAttributedString class]]) {
+                    add([(NSAttributedString *)attributed string]);
+                }
+            }
+            if ([view respondsToSelector:@selector(text)]) {
+                id text = [view valueForKey:@"text"];
+                if ([text isKindOfClass:[NSString class]]) {
+                    add((NSString *)text);
+                }
+            }
+        } @catch (NSException *exception) {
+            // Third-party custom views may reject KVC; ignore and keep other signals.
+        }
+    }
     if (view.accessibilityLabel.length > 0) {
         add(view.accessibilityLabel);
     }
